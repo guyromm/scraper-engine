@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA5AbZzcevgVcOCdu7JdoaGk7X0ch4c3Czu1I2PVBjWQw7YHfoxkkYWzghavs3uVRKO4e7G3CUxWsN8O1k6/nrivZEeTg0yaeB0nGSCmj2bWYnxTTnK7cqzBtmv71we1WtKGQDda/H5T+nIRbNBChPiMB+kR4MYCJ3J9JHPDlqLU3hkg7gkw1Cdle/2QsQ4FyHKNuDfRiQ4eSYQJr2qU7SgLG/kIIoLZOm6vpPUqx/lBg6+lpZj6SsMKMc/G5ckVjtifspzTeeuJHC5HhftymoVlkN7lNTUITZki/dZm4Ym5xo4ArlEpQPeelbpKTdUzB9+owZMfL1kn3snoX9d5ZtUwIDAQAB",
+  "name": "scraper-engine",
+  "version": "2.0.0",
+  "description": "Records what sites send to the browser into a local SQLite database, and runs apps that turn it into tables",
+  "permissions": [
+    "debugger",
+    "webNavigation",
+    "storage",
+    "tabs",
+    "alarms",
+    "offscreen",
+    "userScripts",
+    "downloads",
+    "unlimitedStorage"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "src/background/index.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "scraper-engine \u2014 open dashboard"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",
+    "sandbox": "sandbox allow-scripts allow-forms allow-modals allow-popups; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; child-src 'self' blob:; connect-src *"
+  },
+  "sandbox": {
+    "pages": [
+      "src/dashboard-host/sandbox.html",
+      "src/compute-host/sandbox.html"
+    ]
+  }
+}

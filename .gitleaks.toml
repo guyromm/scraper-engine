@@ -1,0 +1,16 @@
+# gitleaks config for the public scraper-engine repo (#185, plan requirement 10). Default rules, plus allowlists for
+# exactly the false positives the dry runs found (11-20, 11-21), each narrowed to one rule and one path or match.
+# Adding an entry here publishes the reason with it; never allowlist a real value.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "manifest.json \"key\" is the extension's PUBLIC key (it pins the extension id), not a secret"
+targetRules = ["generic-api-key"]
+paths = ['''^manifest\.json$''']
+
+[[allowlists]]
+description = "_meta key NAME in SQL (key = 'p2p_analyze_results'), not a secret value"
+targetRules = ["generic-api-key"]
+regexTarget = "line"
+regexes = ['''key = 'p2p_analyze_results'\s*''']

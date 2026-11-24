@@ -1,0 +1,82 @@
+{
+  "_doc": "Exclusions for tools/public-export.mjs (#185 step 5). Paths ending in '/' exclude a directory. 'allow' clears a finding category for one file or directory, with the reason; use it only for reviewed false positives. Instance-identity terms never go here (see the tool's header). 'noScrub' lists files published verbatim (no term replacement), each with its reason. 'apps.<scraperId>.exclude' adds exclusions for one app (by its manifest scraperId).",
+  "common": {
+    "exclude": []
+  },
+  "engine": {
+    "exclude": [
+      "dist/",
+      "CLAUDE.md",
+      "scraper-web/"
+    ],
+    "_why": {
+      "scraper-web/": "our server deploy (nginx vhosts, chat UI), tracked only for the offsite backup; not part of the engine"
+    }
+  },
+  "app": {
+    "exclude": []
+  },
+  "allow": [
+    {
+      "file": "tools/test-public-export.mjs",
+      "cat": "secret",
+      "why": "synthetic test strings for the scan rules, no real values"
+    },
+    {
+      "file": "tools/test-public-export.mjs",
+      "cat": "ip",
+      "why": "synthetic test strings for the scan rules, no real values"
+    },
+    {
+      "file": "tools/test-public-export.mjs",
+      "cat": "path",
+      "why": "synthetic test strings for the scan rules, no real values"
+    },
+    {
+      "file": "tools/test-public-export.mjs",
+      "cat": "email",
+      "why": "synthetic test strings for the scan rules, no real values"
+    },
+    {
+      "file": "tools/test-public-export.mjs",
+      "cat": "phone",
+      "why": "synthetic test strings for the scan rules, no real values"
+    },
+    {
+      "file": "tools/test-public-export.mjs",
+      "cat": "long-id",
+      "why": "synthetic test strings for the scan rules, no real values"
+    },
+    {
+      "file": "signers/allowed_signers",
+      "cat": "identity",
+      "why": "the instance principal names are intended public (plan 13.6 d)"
+    }
+  ],
+  "noScrub": [
+    {
+      "file": "signers/allowed_signers",
+      "why": "default trusted signers: the two instance keys, named by instance on purpose (plan 13.6 c/d); rewriting the principals would break signature checks"
+    }
+  ],
+  "apps": {
+    "facebook": {
+      "exclude": [
+        "config/collection_target.sql",
+        "config/marketplace_queries.sql"
+      ],
+      "_why": {
+        "config/collection_target.sql": "seed target pages: one user's chosen pages, not app code",
+        "config/marketplace_queries.sql": "seed Marketplace searches: one user's queries"
+      }
+    },
+    "instagram": {
+      "exclude": [
+        "config/search_topics.sql"
+      ],
+      "_why": {
+        "config/search_topics.sql": "seed topic searches: one user's terms"
+      }
+    }
+  }
+}

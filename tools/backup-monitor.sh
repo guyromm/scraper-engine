@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# BACKUP MONITOR — "BACKUPS ARE HOLY" (user, 2026-10-08). DB wipes are EXPECTED periodically; a backup
+# that silently stopped is how data was permanently lost before (raw r, IG targets). So EVERY class of
+# backup is checked every cycle, and while ANY is missing/stale/incomplete the agent is told LOUDLY and
+# REPEATEDLY via notify-agent.sh (send-keys into the Claude pane) — never just this pane's echo.
+#
+# Classes (see docs/DEV-INSTANCE-DATA-INTEGRITY.md):
+#   snapshots  daily dump in .backups/<date>/ — STATUS OK and fresh; table set not shrunken vs recent best
+#   config     config-backup.json in the newest backup dir, fresh
+#   r          raw-capture segments in ~/Downloads/scraper-engine-r-backups — newest segment fresh, watermark lag
+#   app code   apps/<slug>: no uncommitted work; local HEAD == DB-store installed head (pushed / synced)
+#   engine     no uncommitted engine source; HEAD pushed to origin and to the DB engine store
+#   disk       free space on the volume holding OPFS + backups (a full disk evicts OPFS = the wipe)
+#
+# Start: source ./tmux.sh && start backup-monitor     Heartbeat: .monitor-heartbeats/backup-monitor
+set -uo pipefail
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$DIR"
+BACKUP_DIR="${BACKUP_DIR:-$DIR/.backups}"
+RB_DIR="${RB_DIR:-${R_BACKUP_DIR:-$HOME/Downloads/scraper-engine-r-backups}}"
+HB_DIR="${HB_DIR:-$DIR/.monitor-heartbeats}"
+INTERVAL="${INTERVAL:-600}"
+SNAP_MAX_H="${SNAP_MAX_H:-30}"         # a daily backup older than this = missed a day
+SNAP_RUN_MAX_H="${SNAP_RUN_MAX_H:-6}"    # a dump still running after this = hung (a normal run is ~1.5-2h)
+RB_MAX_MIN="${RB_MAX_MIN:-180}"        # newest r segment older than this = r backup stalled
+RB_MAX_LAG="${RB_MAX_LAG:-40000}"      # r ids captured but not yet backed up
+DISK_MIN_PCT="${DISK_MIN_PCT:-10}"     # free % floor
+mkdir -p "$HB_DIR"
+say() { echo "[backup-monitor $(date +%H:%M:%S)] $*"; }
+escalate() { bash "$DIR/tools/notify-agent.sh" "$*" >/dev/null 2>&1 || true; say "ESCALATED: $*"; }
+q() { timeout 60 node "$DIR/tools/db.mjs" -tA "$1" 2>/dev/null | head -1 | tr -d '[:space:]'; }
+age_h() { echo $(( ( $(date +%s) - $(stat -c %Y "$1" 2>/dev/null || echo 0) ) / 3600 )); }
+
+say "started (interval ${INTERVAL}s)"
+while true; do
+  touch "$HB_DIR/backup-monitor"
+  P=(); bk_alive=0
+  dbup=$( [ "$(q "SELECT 1")" = "1" ] && echo 1 || echo 0 )   # DB-dependent checks only when it answers
+
+  # --- snapshots ---
+  if [ ! -f "$BACKUP_DIR/STATUS" ]; then P+=("snapshot backup: no STATUS file — daily backup has never completed")
+  else
+    read -r st sday stime ssize < "$BACKUP_DIR/STATUS" || true
+    # STATUS stays "RUNNING" for the whole multi-hour dump; it is a FAILURE only once no daily-backup.sh is alive
+    # (a crashed run leaves RUNNING behind) or the run has gone on past $SNAP_RUN_MAX_H.
+    bk_alive=$(pgrep -f 'tools/daily-backup.sh' >/dev/null && echo 1 || echo 0)
+    # Also when STATUS says FAIL: the daemon retries every 10 min, so a live run IS the retry under way.
+    if [ "$st" != "OK" ] && [ "$bk_alive" = 1 ]; then
+      rh=$(( ( $(date +%s) - $(date -d "$sday $stime" +%s 2>/dev/null || echo 0) ) / 3600 ))
+      [ "$rh" -ge "$SNAP_RUN_MAX_H" ] && P+=("snapshot backup HUNG: running ${rh}h since $sday $stime")
+    elif [ "$st" != "OK" ]; then P+=("snapshot backup LAST RUN FAILED ($(cat "$BACKUP_DIR/STATUS"))"); fi
+    sage=$(( ( $(date +%s) - $(date -d "$sday $stime" +%s 2>/dev/null || echo 0) ) / 3600 ))
+    [ "$sage" -gt "$SNAP_MAX_H" ] && P+=("snapshot backup STALE: last OK ${sage}h ago ($sday $stime) — the daily backup is not running")
+  fi
+  newest=$(ls -d "$BACKUP_DIR"/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ 2>/dev/null | sort | tail -1)
+  # The in-progress run's folder has no config yet — judge the newest COMPLETED set instead.
+  [ "${bk_alive:-0}" = 1 ] && newest=$(ls -d "$BACKUP_DIR"/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ 2>/dev/null | sort | tail -2 | head -1)
+  if [ -n "$newest" ]; then
+    # TABLES, NOT FILES (2026-10-19). An incremental-chain set writes files only for tables that GREW (a table
+    # with no new rows is recorded in RANGES.json with rows=0 and no file), and a set can hold a killed run's
+    # files next to the retry's. So count tables from RANGES.json when the set has one; fall back to data files
+    # for pre-chain sets. (Fired 'INCOMPLETE: 15 tables vs 28' on the first incremental night, 2026-10-19.)
+    ntab() { if [ -f "$1/RANGES.json" ]; then python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(len(d.get('ranges', d)))" "$1/RANGES.json" 2>/dev/null || echo 0
+             else ls "$1" | grep -c '\.data\.jsonl\.zst$'; fi; }
+    n_new=$(ntab "$newest")
+    best=0; for d in $(ls -d "$BACKUP_DIR"/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ | sort | tail -6); do c=$(ntab "$d"); [ "$c" -gt "$best" ] && best=$c; done
+    running=$(pgrep -f backup-snapshots.mjs >/dev/null && echo 1 || echo 0)
+    if [ "$running" = 0 ] && [ "$best" -gt 0 ] && [ $(( n_new * 100 / best )) -lt 80 ]; then
+      P+=("snapshot backup INCOMPLETE: $(basename "$newest") has $n_new tables vs $best in a recent set")
+    fi
+    # --- config ---
+    cfg="$newest/config-backup.json"
+    if [ ! -s "$cfg" ]; then P+=("config backup MISSING in $(basename "$newest")")
+    elif [ "$(age_h "$cfg")" -gt "$SNAP_MAX_H" ]; then P+=("config backup STALE ($(age_h "$cfg")h)"); fi
+  else P+=("snapshot backup: NO backup directories at all in $BACKUP_DIR"); fi
+
+  # --- raw r ---
+  # Local segments OR the newest one rbackup-offload moved off verified (.rbackup-newest-offloaded carries its mtime):
+  # with a short rbackupKeepLocalH the local dir is often empty while the backup is current on the box.
+  seg=$(ls -t "$RB_DIR"/r-backup-*.jsonl.zst "$HB_DIR/.rbackup-newest-offloaded" 2>/dev/null | head -1)
+  if [ -z "$seg" ]; then P+=("r backup: NO segments in $RB_DIR (and none offloaded)")
+  else
+    smin=$(( ( $(date +%s) - $(stat -c %Y "$seg") ) / 60 ))
+    [ "$smin" -gt "$RB_MAX_MIN" ] && P+=("r backup STALLED: newest segment ${smin}min old ($(basename "$seg"))")
+  fi
+  [ "$dbup" = 1 ] && rmax=$(q "SELECT MAX(id) FROM r") || rmax=""; rwm=$(q "SELECT value FROM _meta WHERE key='r_backup_last_id'")
+  if [ -n "$rmax" ] && [ -n "$rwm" ] && [ $(( rmax - rwm )) -gt "$RB_MAX_LAG" ] 2>/dev/null; then
+    P+=("r backup LAGGING: watermark $rwm vs r max $rmax ($(( rmax - rwm )) captures not backed up)")
+  fi
+
+  # --- app code ---
+  for repo in "$DIR"/apps/*/; do
+    [ -d "$repo/.git" ] || continue; slug=$(basename "$repo")
+    url=$(git -C "$repo" remote get-url origin 2>/dev/null || true)
+    case "$url" in p2p://local/*) ;; *) continue ;; esac          # only repos that publish to the DB store
+    dbslug=${url#p2p://local/}
+    dirty=$(git -C "$repo" status --porcelain --untracked-files=no 2>/dev/null | grep -v ' content/collector.bundle.js$\| dashboard/bundle.js$' | wc -l)
+    [ "$dirty" -gt 0 ] && P+=("app $slug: $dirty UNCOMMITTED file(s) — not backed up anywhere")
+    head=$(git -C "$repo" rev-parse HEAD 2>/dev/null)
+    inst=""; [ "$dbup" = 1 ] && inst=$(q "SELECT installed_sha FROM scraper WHERE id='$dbslug'")
+    [ -n "$inst" ] && [ "$head" != "$inst" ] && P+=("app $slug: local HEAD ${head:0:8} != installed ${inst:0:8} in the DB store — push it, or sync the local repo if the store is ahead")
+  done
+
+  # --- engine ---
+  edirty=$(git status --porcelain --untracked-files=no -- src tools sql vite.config.js manifest.json tmux.sh 2>/dev/null | wc -l)
+  [ "$edirty" -gt 0 ] && P+=("engine: $edirty UNCOMMITTED source file(s) — deployed but not in any repo (commit it — standing permission, CLAUDE.md)")
+  ehead=$(git rev-parse HEAD); oh=$(git rev-parse -q --verify origin/ext-sqlite 2>/dev/null || echo)
+  [ -n "$oh" ] && ! git merge-base --is-ancestor "$ehead" "$oh" 2>/dev/null && P+=("engine: HEAD ${ehead:0:8} not on origin/ext-sqlite (unpushed commits — push it: git push origin ext-sqlite, where this instance may push to origin)")
+  esh=$(q "SELECT sha FROM scraper_git_ref WHERE scraper_id='engine' AND ref='refs/heads/ext-sqlite'")
+  [ -n "$esh" ] && [ "$esh" != "$ehead" ] && P+=("engine: DB engine store at ${esh:0:8} != HEAD ${ehead:0:8} — git push p2p://local/engine ext-sqlite")
+  # EMPTY only on a POSITIVE zero (2026-10-08): `dbup` is sampled at the top of the cycle, so a query that
+  # fails mid-cycle (Chrome restarting) returned "" and was reported as an EMPTY store — a false wipe alarm.
+  if [ "$dbup" = 1 ] && [ -z "$esh" ]; then
+    ecount=$(q "SELECT COUNT(*) FROM scraper_git_ref WHERE scraper_id='engine'")
+    [ "$ecount" = "0" ] && P+=("engine: DB engine store EMPTY — git push p2p://local/engine ext-sqlite")
+  fi
+
+  # --- disk ---
+  freep=$(df --output=pcent "$DIR" | tail -1 | tr -dc '0-9'); freep=$(( 100 - freep ))
+  # RE-ALERT ON WORSENING, NOT EVERY CYCLE (2026-10-13). Sitting just under the floor (dev-b: 330-360G free
+  # = 9-10%, slowly sliding, waiting on a human decision about where r backups go) re-sent the identical
+  # line every 10 min for a day — noise that buries a real change. Escalate on the first crossing, then
+  # again only when free space has dropped another DISK_REALERT_GB since the last alert, or every
+  # DISK_REALERT_H hours. Never silenced: each cycle still logs it here, and recovery resets the state.
+  if [ "$freep" -lt "$DISK_MIN_PCT" ]; then
+    freegb=$(df -BG --output=avail "$DIR" | tail -1 | tr -dc '0-9'); now_s=$(date +%s)
+    if [ -z "${DISK_ALERT_GB:-}" ] || [ "$freegb" -le $(( DISK_ALERT_GB - ${DISK_REALERT_GB:-10} )) ] \
+       || [ $(( now_s - ${DISK_ALERT_AT:-0} )) -ge $(( ${DISK_REALERT_H:-6} * 3600 )) ]; then
+      P+=("DISK only ${freep}% free (${freegb}G) — a full disk evicts OPFS (= DB WIPE)")
+      DISK_ALERT_GB=$freegb; DISK_ALERT_AT=$now_s
+    else
+      say "disk ${freep}% free (${freegb}G) — unchanged since alert at ${DISK_ALERT_GB}G; re-alert at <=$(( DISK_ALERT_GB - ${DISK_REALERT_GB:-10} ))G"
+    fi
+  else
+    DISK_ALERT_GB=; DISK_ALERT_AT=
+  fi
+
+  if [ "${#P[@]}" -gt 0 ]; then
+    msg="*** BACKUP PROBLEM (${#P[@]}) *** "; for p in "${P[@]}"; do msg+="• $p "; done
+    # ALERT ON CHANGE (2026-10-17): an unchanged problem set (e.g. a failed backup that only tonight's run can
+    # fix) was re-sent every cycle — every few minutes, all afternoon. Escalate when the set CHANGES (a new or
+    # worsened problem, compared without digits so a ticking age/size does not count), else remind every 6 h.
+    sig=$(printf '%s\n' "${P[@]}" | sed 's/[0-9]//g' | md5sum | cut -c1-12); now_s=$(date +%s)
+    if [ "$sig" != "${LAST_SIG:-}" ] || [ $(( now_s - ${LAST_SIG_AT:-0} )) -ge 21600 ]; then
+      escalate "$msg"; LAST_SIG=$sig; LAST_SIG_AT=$now_s
+    else
+      say "unchanged since last alert: $msg"
+    fi
+  else
+    LAST_SIG=""; LAST_SIG_AT=0
+    say "ok: snapshots, config, r, app code, engine, disk"
+  fi
+  sleep "$INTERVAL"
+done

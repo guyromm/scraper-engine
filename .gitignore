@@ -1,0 +1,78 @@
+node_modules/
+# dist/ (the built extension, written by ./build.sh) is NOT part of the public tree (#185 plan 11.3: "dist/ leaves
+# git"). Until the cutover, the private history still TRACKS it (a P2P peer could build a consumer zip from it with no
+# build step); an ignore rule does not untrack tracked files, so this line only takes effect on the public history.
+/dist/
+dist._tmp/
+dist._old/
+src/worker/pgdata.tar.gz
+.env
+
+# Scraper packages are their OWN git repos, checked out FROM the extension DB (the
+# DB is each scraper's git remote). The parent repo does not track them.
+apps/
+
+
+# Chrome-for-Testing profile (persistent, holds the live OPFS DB) — never commit
+.cft-profile/
+
+# engine-autoupdate runtime artifacts (must NOT dirty the tree, or the dirty-tree guard
+# would block ff-only auto-updates on an otherwise-clean peer)
+.git-helpers/
+.engine-autoupdate.log
+.tmux-up.log
+.heap-watch/
+.engine-incoming/
+ext-pg.zip
+# emacs autosave/lock files
+\#*\#
+.cft-profile-wa
+.backups
+.chrome-logs
+.monitor-heartbeats
+_*.cjs
+
+# Timestamped/experimental CfT profile copies (drills, fresh-test, corrupt-drill, empty-*) —
+# same as .cft-profile/ above but the dated variants; never commit (they hold OPFS DB copies).
+.cft-profile.*
+# Firefox-port experiments: throwaway .ff*.mjs probe scripts, the .ff-profile, and the dist-ff
+# build output. Local-only; not part of the shipped engine.
+.ff-profile/
+.ff*.mjs
+.ffall2.mjs
+dist-ff/
+# Restore/recovery run logs and one-off capture dumps
+.restore-logs/
+.enable-ig.out
+# Local Claude Code agent config
+.claude/
+.ext-health-last-down
+.build-running
+.rev-watch/
+# per-instance P2P trust (tools/p2p-trust-sync.mjs) — each dev instance trusts its own peers
+.dev-instance.json
+.app-sync-state
+.ext-health.log
+
+# agent message board CLI state (token) — never commit
+/.board/
+/.probe-sqlerr-alerted
+/.probe-sqlerr-monitor
+.stall-diag/
+.db-quick-check/
+# monitor / scheduler runtime state (per instance, rewritten every cycle) — never commit
+/.bot-wall-alerted
+/.fb-session-wall-alerted
+/.import-list-alert
+/.p2p-heal-state
+/.r-retire-last
+/.supply-limited-alerted
+/.supply-limited-monitor
+/.ui-error-seen
+/.ui-error-wm
+/.scheduled*.sh
+/.scheduled.log
+/.db-repair/
+
+# tools/public-export.mjs: instance-identity terms (account/peer/host names) to scan for. Untracked: listing them publishes them.
+.public-export-terms.json

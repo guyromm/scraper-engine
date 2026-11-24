@@ -1,0 +1,5 @@
+# Default trusted signers for scraper-engine (#185 plan 13.6 c/d/e): each dev instance signs its agent's commits
+# with its OWN ed25519 SSH key; code signed by a key listed here applies by itself on public installs (e2).
+# Format: git's gpg.ssh.allowedSignersFile. PUBLIC keys only; private keys stay on their instance.
+caladan@scraper-engine namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPa3isMRrWfnfuLKr10L732TW6yevJQXQ+WR22H5Is3O
+gma6@scraper-engine namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK6wbKB4YNeT15cXGDsJwKbdCQgbFkDBC3mv+C+DlXhg

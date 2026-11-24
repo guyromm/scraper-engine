@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>app dashboard (sandbox)</title>
+</head>
+<body>
+  <div id="app"></div>
+  <script>
+  // SANDBOXED app-dashboard runner. This page runs under the manifest 'sandbox' CSP, so
+  // it MAY eval() the app's dashboard bundle (an extension_pages CSP page cannot). It has
+  // NO chrome.* APIs — instead the host injects a `chrome` shim that brokers
+  // runtime.sendMessage/onMessage/getURL/getManifest over postMessage to the real host.
+  (function () {
+    const parentWin = window.parent;
+    const pending = new Map();
+    let reqId = 0;
+    const listeners = [];
+    let manifest = {};
+    let baseUrl = '';
+    let appState = {};       // URL-persisted UI substate the host handed us on init (selected chat, filters…)
+    const appStateListeners = [];   // fired when the host reports an EXTERNAL appState change (Back/Forward)
+    let permalinkBase = '';  // absolute top-frame URL (minus hash) for building shareable deep-links
+    let inited = false;      // guards against a 2nd 'init' re-eval'ing the bundle (⇒ double mount)
+
+    // The chrome.runtime shim the app dashboard sees.
+    const chromeShim = {
+      runtime: {
+        sendMessage(msg) {
+          return new Promise((resolve) => {
+            const id = ++reqId;
+            pending.set(id, resolve);
+            parentWin.postMessage({ __appdash: true, kind: 'sendMessage', id, msg }, '*');
+          });
+        },
+        onMessage: {
+          addListener(fn) { listeners.push(fn); },
+          removeListener(fn) { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); },
+        },
+        getURL(path) { return baseUrl + String(path || '').replace(/^\//, ''); },
+        getManifest() { return manifest; },
+        get id() { return manifest?.__id || ''; },
+      },
+      // Generic URL-persisted UI state, brokered to the top-frame hash (the sandboxed iframe can't
+      // write it directly). Any app can read its restored state and push updates that survive reload.
+      // Open an external link in a REAL top-level tab. Needed because a plain <a target="_blank"> from
+      // inside this sandboxed iframe produces a SANDBOXED tab, which sites sending X-Frame-Options:
+      // DENY (instagram.com) refuse with ERR_BLOCKED_BY_RESPONSE. The host opens it unsandboxed.
+      openUrl(url) { parentWin.postMessage({ __appdash: true, kind: 'open-url', url: String(url || '') }, '*'); },
+      // Open one of this app's own screens (an appState) in a NEW tab, e.g. on ctrl/cmd/middle-click of an
+      // in-app link. The host builds the URL (same dashboard, this app), since this iframe can't open one.
+      openAppState(state) { parentWin.postMessage({ __appdash: true, kind: 'open-appstate', state: { ...(state || {}) } }, '*'); },
+      appState: {
+        get() { return { ...appState }; },
+        set(state) { appState = { ...(state || {}) }; parentWin.postMessage({ __appdash: true, kind: 'set-appstate', state: appState }, '*'); },
+        // Register a callback fired when the URL state changes EXTERNALLY (browser Back/Forward) so the
+        // app can repaint to that place. The callback gets the new appState object.
+        onChange(fn) { if (typeof fn === 'function') appStateListeners.push(fn); },
+        // Build a shareable absolute permalink to the app's own deep state (app id auto-included).
+        permalink(state) {
+          const params = new URLSearchParams({ app: manifest?.scraperId || manifest?.name || '', ...(state || {}) });
+          return `${permalinkBase}#/?${params.toString()}`;
+        },
+      },
+    };
+
+    window.addEventListener('message', async (e) => {
+      const d = e.data;
+      if (!d || !d.__appdash) return;
+      if (d.kind === 'init') {
+        // ONCE-GUARD: eval'ing the bundle twice MOUNTS THE APP TWICE — the dashboard renders
+        // duplicated (observed on Instagram). The host calls initSandbox() from BOTH the
+        // bundle-loaded path and the 'sandbox-ready' handler; whichever runs second used to post a
+        // second 'init' here, and this handler re-eval'd d.code unconditionally, so mount() ran
+        // again into the same #app target. The host now guards too, but THIS is the authoritative
+        // check: nothing may eval an app bundle into an already-initialised sandbox. A genuine app
+        // SWITCH reloads the iframe (fresh document ⇒ fresh guard), so this never blocks a real
+        // change of app.
+        if (inited) return;
+        inited = true;
+        // Host handed us the app bundle + broker config. Set up the shim, then eval.
+        manifest = d.manifest || {};
+        baseUrl = d.baseUrl || '';
+        appState = d.appState || {};   // URL-persisted UI substate to restore (selected chat, filters…)
+        permalinkBase = d.permalinkBase || '';
+        window.chrome = chromeShim;
+        try {
+          // eslint-disable-next-line no-eval
+          (0, eval)(d.code);
+          parentWin.postMessage({ __appdash: true, kind: 'ready' }, '*');
+        } catch (err) {
+          document.getElementById('app').textContent = 'dashboard failed to load: ' + (err && err.message);
+          parentWin.postMessage({ __appdash: true, kind: 'error', error: String(err && err.message) }, '*');
+        }
+      } else if (d.kind === 'response') {
+        const r = pending.get(d.id); if (r) { pending.delete(d.id); r(d.result); }
+      } else if (d.kind === 'broadcast') {
+        // A runtime broadcast the host relayed down — fire the app's onMessage listeners.
+        for (const fn of listeners) { try { fn(d.msg, {}, () => {}); } catch {} }
+      } else if (d.kind === 'appstate') {
+        // The URL state changed externally (browser Back/Forward). Update + notify the app to repaint.
+        appState = d.appState || {};
+        for (const fn of appStateListeners) { try { fn({ ...appState }); } catch {} }
+      }
+    });
+
+    // Tell the host we're ready to receive the bundle.
+    parentWin.postMessage({ __appdash: true, kind: 'sandbox-ready' }, '*');
+  })();
+  </script>
+</body>
+</html>

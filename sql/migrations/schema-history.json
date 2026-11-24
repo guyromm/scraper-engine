@@ -1,0 +1,2102 @@
+{
+ "format": 1,
+ "epoch": 1,
+ "entries": [
+  {
+   "id": 0,
+   "name": "baseline",
+   "destructive": false,
+   "createdAt": "2026-11-24T15:50:54+02:00",
+   "spec": {
+    "tables": {
+     "_compute_asset": {
+      "columns": {
+       "name": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 1
+       },
+       "url": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "sha256": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "content_type": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "'application/octet-stream'",
+        "pk": 0
+       },
+       "size": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "data_b64": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "fetched_at": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "datetime('now')",
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "_meta": {
+      "columns": {
+       "key": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 1
+       },
+       "value": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "app_log": {
+      "columns": {
+       "id": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 1
+       },
+       "ts": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       },
+       "scope": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "source": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "level": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "'info'",
+        "pk": 0
+       },
+       "event": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "msg": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "fields": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "run_id": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "origin": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "'local'",
+        "pk": 0
+       },
+       "seen_at": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "app_migration": {
+      "columns": {
+       "app": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 1
+       },
+       "id": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 2
+       },
+       "name": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "destructive": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "up_checksum": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "down_sql": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "applied_sha": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "how": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "applied_at": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "compute_job_state": {
+      "columns": {
+       "slug": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 1
+       },
+       "job": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 2
+       },
+       "cursor": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "running": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "processed_total": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "last_batch": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "last_ms": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "last_run_at": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "last_ok_at": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "last_error": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "import_remote": {
+      "columns": {
+       "id": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 1
+       },
+       "name": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "get_url": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "target_table": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "login_url": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "email": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "password": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "login_body_template": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "every_minutes": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "360",
+        "pk": 0
+       },
+       "max_rows": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "20000",
+        "pk": 0
+       },
+       "enabled": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "1",
+        "pk": 0
+       },
+       "created_at": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "log_share_consumer": {
+      "columns": {
+       "fingerprint": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 1
+       },
+       "public_jwk": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "label": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "peer_id": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "task": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "first_seen": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       },
+       "last_used": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "bundles": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "revoked_at": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "revoke_note": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "log": {
+      "columns": {
+       "id": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 1
+       },
+       "ts": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       },
+       "source": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "level": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "'info'",
+        "pk": 0
+       },
+       "msg": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "p2p_auto_pull": {
+      "columns": {
+       "peer_id": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 1
+       },
+       "slug": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 2
+       },
+       "enabled": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "1",
+        "pk": 0
+       },
+       "created_at": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       },
+       "last_pull": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "last_head": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "peer_label": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "p2p_code_ancestry": {
+      "columns": {
+       "app": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 1
+       },
+       "sha": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 2
+       },
+       "anc": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 3
+       }
+      },
+      "uniques": []
+     },
+     "p2p_code_graft": {
+      "columns": {
+       "app": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 1
+       },
+       "commit_sha": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 2
+       },
+       "extra_parent": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 3
+       },
+       "created_at": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "p2p_code_history": {
+      "columns": {
+       "id": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 1
+       },
+       "peer_id": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "peer_label": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "slug": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "scraper_id": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "action": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "from_head": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "to_head": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "relation": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "objects": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "conflicts": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "result": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "error": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "at": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "p2p_ingest_history": {
+      "columns": {
+       "id": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 1
+       },
+       "peer_id": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "peer_label": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "table_name": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "flavor": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "file_name": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "event": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "rows_total": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "new_count": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "newer_count": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "older_count": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "same_count": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "middle_count": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "inserted": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "failed": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "skipped": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "error": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "at": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "p2p_peer_names": {
+      "columns": {
+       "peer_id": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 1
+       },
+       "label": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "updated_at": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "p2p_peer_scrapers": {
+      "columns": {
+       "peer_id": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 1
+       },
+       "slug": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 2
+       },
+       "scraper_id": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "head": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "object_count": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "display_name": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "first_seen": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       },
+       "last_seen": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "p2p_range_done": {
+      "columns": {
+       "infohash": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 1
+       },
+       "table_name": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "flavor": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "peer_name": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "seed_id": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "range_lo": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "range_hi": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "verdict": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "diff_rows": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "inserted": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "failed": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "app_sha": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "done_at": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       },
+       "rule_ver": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "p2p_seed_frames": {
+      "columns": {
+       "seed_id": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 1
+       },
+       "frame_no": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 2
+       },
+       "rowid_lo": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "rowid_hi": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "byte_offset": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "byte_len": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "sha1": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "p2p_seed_peers": {
+      "columns": {
+       "seed_id": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 1
+       },
+       "peer_id": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 2
+       },
+       "first_seen": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       },
+       "last_seen": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "p2p_seed_recipe": {
+      "columns": {
+       "seed_id": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 1
+       },
+       "table_name": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "flavor": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "cols_json": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "codec": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "frame_count": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "total_bytes": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "created_at": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "p2p_seeds": {
+      "columns": {
+       "id": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 1
+       },
+       "table_name": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "flavor": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "'data'",
+        "pk": 0
+       },
+       "time_from": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "time_to": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "created_at": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       },
+       "imported_at_cutoff": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "row_count": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "byte_size": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "infohash": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "label": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "bytes_uploaded": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "peer_connections": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "downloads_completed": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "unique_peers": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "retired_at": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "max_rowid": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "range_lo": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "range_closed": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "priority_list": {
+      "columns": {
+       "app": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 1
+       },
+       "key": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 2
+       },
+       "priority": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "weight": {
+        "type": "REAL",
+        "notnull": 1,
+        "dflt": "1",
+        "pk": 0
+       },
+       "rule": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "fetched_at": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "r_content_key": {
+      "columns": {
+       "id": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 1
+       },
+       "op": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "vk": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "r_retirement": {
+      "columns": {
+       "id": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 1
+       },
+       "created_at": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       },
+       "mode": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "'backup'",
+        "pk": 0
+       },
+       "ts_from": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "ts_to": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "id_from": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "id_to": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "apps": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "origins": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "est_rows": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "est_bytes": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "status": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "'pending'",
+        "pk": 0
+       },
+       "phase_detail": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "export_path": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "export_bytes": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "rows_written": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "rows_verified": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "rows_deleted": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "error": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "started_at": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "finished_at": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "r_volume_ts": {
+      "columns": {
+       "day": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 1
+       },
+       "app": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 2
+       },
+       "origin": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 3
+       },
+       "n": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "bytes": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "unsized": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "r": {
+      "columns": {
+       "id": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 1
+       },
+       "ts": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "req_h": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "resp_h": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "s": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "v": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "url": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "method": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "page_url": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "tab_id": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "browser_ip": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "user_agent": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "req_body": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "op": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "app": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "origin": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "'local'",
+        "pk": 0
+       },
+       "src_id": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "nbytes": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "scraper_commit_index": {
+      "columns": {
+       "scraper_id": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 1
+       },
+       "sha": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 2
+       },
+       "parents": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "semver": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "message": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "committed_at": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "tree_sha": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "scraper_git_object": {
+      "columns": {
+       "scraper_id": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 1
+       },
+       "sha": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 2
+       },
+       "type": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "content": {
+        "type": "BLOB",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "scraper_git_ref": {
+      "columns": {
+       "scraper_id": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 1
+       },
+       "ref": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 2
+       },
+       "sha": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "scraper": {
+      "columns": {
+       "id": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 1
+       },
+       "name": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "description": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "homepage": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "scraper_id": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "table_prefix": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "installed_sha": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "enabled": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "source_kind": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "source_ref": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "created_at": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       },
+       "updated_at": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       },
+       "user_disabled": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "seed_histogram_cache": {
+      "columns": {
+       "seed_id": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 1
+       },
+       "num_buckets": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 2
+       },
+       "table_version": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "result_json": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "computed_at": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "slow_op_log": {
+      "columns": {
+       "id": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 1
+       },
+       "ts": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       },
+       "kind": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "label": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "sql_head": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "duration_ms": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "rows": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "snapshot_run_history": {
+      "columns": {
+       "id": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 1
+       },
+       "started_at": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       },
+       "finished_at": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "duration_ms": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "trigger": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "status": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "total_inserted": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": "0",
+        "pk": 0
+       },
+       "tables_json": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "materialized_json": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "error": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "sync_remote_state": {
+      "columns": {
+       "remote_id": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 1
+       },
+       "last_pushed_ts": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "jwt": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "jwt_email": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "jwt_exp": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "last_pushed_at": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "last_error": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "pushed_count": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "late_rowid": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "late_backfill_until": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "sync_remote": {
+      "columns": {
+       "id": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 1
+       },
+       "name": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "login_url": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "email": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "password": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "post_url": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "snapshot_table": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "enabled": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "1",
+        "pk": 0
+       },
+       "batch_size": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "500",
+        "pk": 0
+       },
+       "created_at": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       },
+       "login_body_template": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "grant_role": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": "'admin'",
+        "pk": 0
+       },
+       "first_sighting_only": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "column_map": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "row_filter": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "push_options": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       }
+      },
+      "uniques": []
+     }
+    },
+    "indexes": {
+     "app_log_event_idx": {
+      "table": "app_log",
+      "ddl": "CREATE INDEX app_log_event_idx ON app_log (event, id)",
+      "sql": "create index app_log_event_idx on app_log (event, id)"
+     },
+     "app_log_scope_id_idx": {
+      "table": "app_log",
+      "ddl": "CREATE INDEX app_log_scope_id_idx ON app_log (scope, id)",
+      "sql": "create index app_log_scope_id_idx on app_log (scope, id)"
+     },
+     "app_log_ts_idx": {
+      "table": "app_log",
+      "ddl": "CREATE INDEX app_log_ts_idx ON app_log (ts)",
+      "sql": "create index app_log_ts_idx on app_log (ts)"
+     },
+     "log_source_idx": {
+      "table": "log",
+      "ddl": "CREATE INDEX log_source_idx ON log(source)",
+      "sql": "create index log_source_idx on log(source)"
+     },
+     "log_ts_idx": {
+      "table": "log",
+      "ddl": "CREATE INDEX log_ts_idx ON log(ts DESC)",
+      "sql": "create index log_ts_idx on log(ts desc)"
+     },
+     "p2p_ingest_history_at_idx": {
+      "table": "p2p_ingest_history",
+      "ddl": "CREATE INDEX p2p_ingest_history_at_idx ON p2p_ingest_history(at DESC)",
+      "sql": "create index p2p_ingest_history_at_idx on p2p_ingest_history(at desc)"
+     },
+     "p2p_ingest_history_table_idx": {
+      "table": "p2p_ingest_history",
+      "ddl": "CREATE INDEX p2p_ingest_history_table_idx ON p2p_ingest_history(table_name, at DESC)",
+      "sql": "create index p2p_ingest_history_table_idx on p2p_ingest_history(table_name, at desc)"
+     },
+     "r_app_id_idx": {
+      "table": "r",
+      "ddl": "CREATE INDEX r_app_id_idx ON r (app, id)",
+      "sql": "create index r_app_id_idx on r (app, id)"
+     },
+     "r_content_key_op_vk_idx": {
+      "table": "r_content_key",
+      "ddl": "CREATE INDEX r_content_key_op_vk_idx ON r_content_key (op, vk, id)",
+      "sql": "create index r_content_key_op_vk_idx on r_content_key (op, vk, id)"
+     },
+     "r_nbytes_idx": {
+      "table": "r",
+      "ddl": "CREATE INDEX r_nbytes_idx ON r (app, ts, nbytes)",
+      "sql": "create index r_nbytes_idx on r (app, ts, nbytes)"
+     },
+     "r_op_id_idx": {
+      "table": "r",
+      "ddl": "CREATE INDEX r_op_id_idx ON r (op, id)",
+      "sql": "create index r_op_id_idx on r (op, id)"
+     },
+     "r_origin_id_idx": {
+      "table": "r",
+      "ddl": "CREATE INDEX r_origin_id_idx ON r (origin, id)",
+      "sql": "create index r_origin_id_idx on r (origin, id)"
+     },
+     "r_origin_src_uidx": {
+      "table": "r",
+      "ddl": "CREATE UNIQUE INDEX r_origin_src_uidx ON r (origin, src_id)",
+      "sql": "create unique index r_origin_src_uidx on r (origin, src_id)"
+     },
+     "r_retirement_status_idx": {
+      "table": "r_retirement",
+      "ddl": "CREATE INDEX r_retirement_status_idx ON r_retirement (status, id)",
+      "sql": "create index r_retirement_status_idx on r_retirement (status, id)"
+     },
+     "r_rollup_idx": {
+      "table": "r",
+      "ddl": "CREATE INDEX r_rollup_idx ON r (id, ts, app, origin, nbytes)",
+      "sql": "create index r_rollup_idx on r (id, ts, app, origin, nbytes)"
+     },
+     "r_ts_app_idx": {
+      "table": "r",
+      "ddl": "CREATE INDEX r_ts_app_idx ON r (ts, app, nbytes)",
+      "sql": "create index r_ts_app_idx on r (ts, app, nbytes)"
+     },
+     "r_ts_idx": {
+      "table": "r",
+      "ddl": "CREATE INDEX r_ts_idx ON r (ts DESC)",
+      "sql": "create index r_ts_idx on r (ts desc)"
+     },
+     "slow_op_log_ts_idx": {
+      "table": "slow_op_log",
+      "ddl": "CREATE INDEX slow_op_log_ts_idx ON slow_op_log(ts DESC)",
+      "sql": "create index slow_op_log_ts_idx on slow_op_log(ts desc)"
+     }
+    }
+   }
+  }
+ ]
+}

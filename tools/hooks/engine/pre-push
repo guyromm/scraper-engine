@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# ENGINE repo pre-push hook (installed by tools/install-app-hooks.sh via core.hooksPath).
+# 1. Refuses to push an engine rev whose sql/schema/ changes are not covered by verified up/down migrations
+#    in sql/migrations/ — to ANY remote (origin, p2p://, …). Peers apply engine migrations at boot after
+#    engine-autoupdate, so an unmigrated engine schema change would never reach their existing DBs.
+#    Same checker as the app repos (it detects the engine root). See docs/APP-SCHEMA-MIGRATIONS.md.
+#    Emergency override (loud, never default): ALLOW_UNMIGRATED_SCHEMA=1 git push …
+# 2. PUBLIC REMOTE ONLY (#185, requirement 10): a push to the public GitHub repo also has to pass
+#    tools/public-secret-scan.mjs (export rules + gitleaks over the pushed commits). The public remote is matched by
+#    URL: git config scraperengine.publicRemote (a regex), default github.com[:/]owner/scraper-engine. There is no
+#    override for this one.
+set -u
+HOOKS="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+ROOT="$(cd "$HOOKS/../.." && pwd)"
+REFS="$(cat)"                                         # stdin is read once and fed to both checks
+printf '%s\n' "$REFS" | "$HOOKS/app/pre-push" "$@" || exit $?
+
+URL="${2:-}"
+PUB="$(git config --get scraperengine.publicRemote || echo 'github\.com[:/]owner/scraper-engine(\.git)?$')"
+[[ "$URL" =~ $PUB ]] || exit 0
+Z=0000000000000000000000000000000000000000
+rc=0
+while read -r lref lsha rref rsha; do
+  [ -n "${lsha:-}" ] || continue
+  [ "$lsha" = "$Z" ] && continue                      # deleting a remote ref — nothing to scan
+  base=()
+  if [ "$rsha" != "$Z" ] && git cat-file -e "${rsha}^{commit}" 2>/dev/null; then base=(--base "$rsha"); fi
+  node "$ROOT/tools/public-secret-scan.mjs" --rev "$lsha" "${base[@]}" || rc=1
+done <<< "$REFS"
+[ $rc -ne 0 ] && echo "pre-push: push to the PUBLIC repo refused by the secret scan (see above)." >&2
+exit $rc

@@ -1,0 +1,12 @@
+{
+  "_comment": "Copy to .dev-instance.json (gitignored). It holds this instance's CREDENTIALS and trust: never commit it, never send it anywhere, never put it in a zip. Delete the keys you don't use; every key is optional.",
+  "trustedPeers": [
+    { "displayName": "the P2P display name of a dev instance you run and trust" }
+  ],
+  "trustSecrets": [
+    { "label": "a name for the group", "secret": "a long random string shared only with your own instances (>= 8 chars)" }
+  ],
+  "rbackupRemote": "rclone-remote:path (where rbackup-offload MOVES r backup segments; must support MD5. Unset = backups stay local)",
+  "rbackupKeepLocalH": 48,
+  "rRetireDays": 7
+}

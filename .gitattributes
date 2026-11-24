@@ -1,0 +1,6 @@
+# Source must always diff/merge as text — a stray literal NUL once made git treat .js as binary
+# (diffs hidden, conflicts unmergeable). Escapes like \x00 are fine; literal control bytes are not.
+*.js diff merge=text
+*.mjs diff merge=text
+*.svelte diff merge=text
+*.sql diff merge=text

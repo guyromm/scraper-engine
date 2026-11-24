@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>compute (sandbox)</title>
+</head>
+<body>
+  <script>
+  // SANDBOXED per-app COMPUTE runner. Runs under the manifest 'sandbox' CSP (script-src allows
+  // 'unsafe-eval' + 'wasm-unsafe-eval') — so it MAY eval() an app's compute bundle AND eval the
+  // ONNX Runtime Web UMD, which an extension_pages CSP page cannot. It has NO chrome.* / DB / network
+  // of its own; the offscreen host brokers everything over postMessage:
+  //   host → sandbox : {kind:'init', code, manifest}   {kind:'run', runId, job, params}
+  //                    {kind:'response', id, result}
+  //   sandbox → host : {kind:'sandbox-ready'|'ready'|'error'}  {kind:'call', id, fn, args}
+  //                    {kind:'run-done'|'run-error', runId, ...}
+  //
+  // ORT LOADING (the CSP-legal recipe — verified): use ORT **1.16.3** (its UMD ort.wasm.min.js has
+  // ZERO dynamic import() — 1.19 loads its wasm glue via import(), which NO CSP context here allows
+  // for a fetched/blob URL). We eval() the UMD (→ self.ort), then point ort.env.wasm.wasmPaths at a
+  // BLOB url of the fetched .wasm (ORT fetch()es it — connect-src-legal — never import()s it).
+  // Models load as BYTES via InferenceSession.create(bytes) — also no import.
+  //
+  // The app bundle, when eval'd, assigns self.__compute = { jobName: async (ctx, params) =>
+  // ({processed, cursor, done}) }, processing ONE incremental batch per call.
+  (function () {
+    const parentWin = window.parent;
+    const pending = new Map();
+    let callId = 0;
+    let manifest = {};
+
+    function call(fn, args) {
+      return new Promise((resolve, reject) => {
+        const id = ++callId;
+        pending.set(id, { resolve, reject });
+        parentWin.postMessage({ __compute: true, kind: 'call', id, fn, args }, '*');
+      });
+    }
+
+    // Fetch a manifest-declared binary asset by key → Uint8Array. Host fetches-on-first-run, verifies
+    // sha256, caches in _compute_asset, serves base64 bytes thereafter.
+    async function assetBytes(key) {
+      const b64 = await call('asset', { key });
+      const bin = atob(b64); const u = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+      return u;
+    }
+
+    const ctx = {
+      db: {
+        query: (sql, params = []) => call('db.query', { sql, params }),
+        exec:  (sql, params = []) => call('db.exec',  { sql, params }),
+      },
+      asset: assetBytes,
+      log: (msg) => call('log', { msg: String(msg) }),
+      manifest: () => manifest,
+
+      _ort: null,
+      _sessions: new Map(),
+      // Lazily eval the ORT 1.16.3 UMD (from the 'ort' asset) and point it at the fetched wasm (the
+      // 'ort-wasm' asset) via a blob URL. Returns self.ort.
+      async ort() {
+        if (this._ort) return this._ort;
+        const rt = manifest?.compute?.runtime || {};
+        // The engine framework registers the two runtime assets under FIXED keys ('ort' = the UMD .js,
+        // 'ort-wasm' = the .wasm) derived from runtime.jsKey/wasmKey (default 'ort'/'ort-wasm'). Fetch
+        // by those keys, NOT by the manifest's {url,sha256} objects.
+        const umd = new TextDecoder().decode(await assetBytes(rt.jsKey || 'ort'));
+        (0, eval)(umd);                                  // UMD assigns self.ort
+        const ort = self.ort;
+        if (!ort || !ort.InferenceSession) throw new Error('ORT UMD eval did not expose self.ort');
+        const wasmBytes = await assetBytes(rt.wasmKey || 'ort-wasm');
+        ort.env.wasm.numThreads = 1;                     // crossOriginIsolated:false → single-thread
+        ort.env.wasm.simd = true;
+        ort.env.wasm.proxy = false;
+        // ORT 1.16.3 loads its .wasm by fetch()ing `<wasmPaths base>/<name>` — but neither a blob URL
+        // (no base+filename semantics), an object-key map, nor wasmBinary works here (all fail with
+        // "no available backend found: Failed to fetch"; only a fetchable http BASE string works, and
+        // we have NO server). So we PATCH fetch: ORT fetches a dummy base URL ending in the wasm name;
+        // we intercept that one request and serve the cached bytes from a Response. CSP-legal (patching
+        // a global), keeps everything fetched/cached — nothing baked. (Verified: SFace session builds.)
+        const wasmName = rt.wasmName || 'ort-wasm-simd.wasm';
+        if (!self.__ortFetchPatched) {
+          const orig = self.fetch.bind(self);
+          const cache = (self.__ortWasmCache = self.__ortWasmCache || {});
+          self.fetch = (input, init) => {
+            const u = typeof input === 'string' ? input : (input && input.url) || '';
+            for (const nm in cache) {
+              if (u.indexOf(nm) >= 0) return Promise.resolve(new Response(cache[nm], { status: 200, headers: { 'Content-Type': 'application/wasm' } }));
+            }
+            return orig(input, init);
+          };
+          self.__ortFetchPatched = true;
+        }
+        self.__ortWasmCache[wasmName] = wasmBytes;
+        ort.env.wasm.wasmPaths = 'https://ort.invalid/';  // any base ending in the name → our fetch patch
+        this._ort = ort;
+        return ort;
+      },
+      async session(modelKey, opts = {}) {
+        if (this._sessions.has(modelKey)) return this._sessions.get(modelKey);
+        const ort = await this.ort();
+        const model = await assetBytes(modelKey);
+        const sess = await ort.InferenceSession.create(model, {
+          executionProviders: ['wasm'], graphOptimizationLevel: 'all', ...opts,
+        });
+        this._sessions.set(modelKey, sess);
+        return sess;
+      },
+      async Tensor() { return (await this.ort()).Tensor; },
+    };
+
+    window.addEventListener('message', async (e) => {
+      const d = e.data;
+      if (!d || !d.__compute) return;
+      if (d.kind === 'init') {
+        manifest = d.manifest || {};
+        try {
+          // eslint-disable-next-line no-eval
+          (0, eval)(d.code);
+          if (!self.__compute || typeof self.__compute !== 'object') {
+            throw new Error('compute bundle did not assign self.__compute');
+          }
+          parentWin.postMessage({ __compute: true, kind: 'ready', jobs: Object.keys(self.__compute) }, '*');
+        } catch (err) {
+          parentWin.postMessage({ __compute: true, kind: 'error', error: String(err && err.stack || err) }, '*');
+        }
+      } else if (d.kind === 'run') {
+        const { runId, job, params } = d;
+        try {
+          const fn = self.__compute && self.__compute[job];
+          if (typeof fn !== 'function') throw new Error(`no compute job '${job}'`);
+          const result = await fn(ctx, params || {});
+          parentWin.postMessage({ __compute: true, kind: 'run-done', runId, result }, '*');
+        } catch (err) {
+          parentWin.postMessage({ __compute: true, kind: 'run-error', runId, error: String(err && err.stack || err) }, '*');
+        }
+      } else if (d.kind === 'response') {
+        const p = pending.get(d.id);
+        if (p) { pending.delete(d.id); d.error ? p.reject(new Error(d.error)) : p.resolve(d.result); }
+      }
+    });
+
+    parentWin.postMessage({ __compute: true, kind: 'sandbox-ready' }, '*');
+  })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# App repo pre-push hook (installed by tools/install-app-hooks.sh via core.hooksPath).
+# Refuses to push an app rev whose schema/ changes are not covered by verified up/down migrations —
+# to ANY remote (origin, p2p://, …). See docs/APP-SCHEMA-MIGRATIONS.md.
+# Emergency override (loud, never default): ALLOW_UNMIGRATED_SCHEMA=1 git push …
+set -u
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../../.." && pwd)"
+TOP="$(git rev-parse --show-toplevel)"
+Z=0000000000000000000000000000000000000000
+rc=0
+while read -r lref lsha rref rsha; do
+  [ "$lsha" = "$Z" ] && continue                      # deleting a remote ref — nothing to check
+  base=()
+  if [ "$rsha" != "$Z" ] && git cat-file -e "${rsha}^{commit}" 2>/dev/null; then base=(--base "$rsha"); fi
+  node "$ROOT/tools/check-app-migrations.mjs" "$TOP" --rev "$lsha" "${base[@]}" --quiet || rc=1
+done
+[ $rc -ne 0 ] && echo "pre-push: refused — write the migration (node tools/new-app-migration.mjs $TOP <name>), commit, push again." >&2
+exit $rc
