@@ -201,5 +201,22 @@ while true; do
     fi
   elif [ -s "$IMPSIG" ]; then : > "$IMPSIG"; escalate "IMPORT LIST OK again: $IMP"
   fi
+  # STALE SERVICE WORKER (2026-11-28): Chrome can keep running a cached OLD extension service worker across builds
+  # and restarts while the DB worker is current, so running_build_sha looks right and every merged SW change silently
+  # does nothing (44 h on one host: a capture filter and an alarm never ran). build.sh checks only right after its own
+  # start, so check every cycle here. Two stale cycles in a row escalate, then hourly while it lasts (one stale cycle
+  # can be a build in progress); a build stamped <180 s ago (.build-running) is skipped. Alert only: the fix (stamp +1 ms, the SW's own safe reload) is
+  # the agent's call, never done silently here.
+  BR_AGE=$(( $(date +%s) - $(cat "$DIR/.build-running" 2>/dev/null || echo 0) ))
+  if [ "$BR_AGE" -ge 180 ]; then
+    BC=$(timeout 60 bash "$DIR/tools/build-check.sh" 2>&1); BC_RC=$?
+    if [ "$BC_RC" -eq 2 ]; then
+      SW_STALE_N=$(( ${SW_STALE_N:-0} + 1 ))
+      [ $(( SW_STALE_N % 6 )) -eq 2 ] && escalate "*** SW STALE *** the extension service worker is on OLD code: $BC — merged SW changes are NOT running. Fix: bump dist/build-stamp.txt by 1 ms (the SW's own safe reload), then re-run tools/build-check.sh."
+    else
+      [ "${SW_STALE_N:-0}" -ge 2 ] && escalate "SW STALE cleared: $BC"
+      SW_STALE_N=0
+    fi
+  fi
   sleep "$INTERVAL"
 done
