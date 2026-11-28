@@ -7,6 +7,7 @@ import { dbExec, dbExecBatch, getCaptureConfigs } from './index.js';
 import { extractOpName } from '../shared/op-name.js';
 import { contentKey } from '../shared/content-key.js';
 import { appForUrlWith } from '../shared/app-attribution.js';
+import { extractJsonScriptBlocks, normalizeMarkers } from '../shared/html-json-blocks.js';
 
 // Capture filter is driven by the installed scrapers' manifests (#29) via
 // getCaptureConfigs() — one normalized config per enabled scraper: { hostPattern,
@@ -41,8 +42,9 @@ function captureCfg() {
         .filter(Boolean),
       // APP-DECLARED RAW-HTML URL patterns (2026-09-09): a matching response's HTML is stored VERBATIM
       // rather than dropped for having no extractable JSON. See scraper-runtime capture.rawHtml.
+      // A rule with jsonScriptMarkers keeps only the matching JSON script blocks (see html-json-blocks.js).
       rawHtml: cfgs.flatMap(c => c.rawHtml || []).filter(n => n && n.urlPattern)
-        .map(n => { try { return new RegExp(n.urlPattern); } catch { return null; } })
+        .map(n => { try { return { re: new RegExp(n.urlPattern), markers: normalizeMarkers(n.jsonScriptMarkers) }; } catch { return null; } })
         .filter(Boolean),
       maxBodyBytes: Math.max(...cfgs.map(c => c.maxBodyBytes || 0), 100 * 1024 * 1024),
       // APP-DECLARED CONTENT KEYS (2026-11-13, #269/1): op → { items, fields }. See shared/content-key.js.
@@ -314,8 +316,16 @@ function fetchBody(tabId, requestId, key) {
             // an app's capture.rawHtml pattern, store the HTML VERBATIM (the app parses its prose-only
             // fields from r.v). This is the ONLY way a server-rendered HTML page with no embedded JSON
             // reaches r — the default path below drops it. Store raw and stop here.
-            if (body == null && captureCfg().rawHtml.some((re2) => re2.test(req.url || ''))) {
-              insertCapture(req, raw, { isRaw: true });
+            // A rule with jsonScriptMarkers stores only the marker-matching <script type="application/json">
+            // blocks, parsed, as one JSON array; a page with no matching block stores nothing.
+            const rh = body == null ? captureCfg().rawHtml.find((r2) => r2.re.test(req.url || '')) : null;
+            if (rh) {
+              if (!rh.markers) insertCapture(req, raw, { isRaw: true });
+              else {
+                const ex = extractJsonScriptBlocks(raw, rh.markers);
+                if (ex.blocks.length) insertCapture(req, ex.blocks);
+                else console.warn(`[capture-chrome] html json-blocks: no block matched (${ex.scanned} scanned, ${ex.bad} unparsable): ${req.url}`);
+              }
               cleanup(key);
               return;
             }

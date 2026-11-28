@@ -855,6 +855,32 @@ export async function missingCommits(db, slug) {
 }
 
 /**
+ * Is `sha` the installed head or one of its ancestors? (2026-11-17, review #131.) Same walk as missingCommits (commit
+ * objects only, one indexed lookup each), stopping at the first hit or after `cap` commits. The auto-pull asks this
+ * before fetching: a peer whose head we already contain (we are ahead, e.g. running a branch past its master) has
+ * nothing for us, and without the check every head change cost a bundle round-trip and a no-op merge.
+ * Returns { head, contains }.
+ */
+export async function headContains(db, slug, sha, cap = 20000) {
+  const { scraperId, installedSha } = await repoIdFor(db, slug);
+  const refs = new Map((await db.query(`SELECT ref, sha FROM scraper_git_ref WHERE scraper_id = $1`, [scraperId])).rows.map((r) => [r.ref, r.sha]));
+  const head = resolveHead(refs, installedSha);
+  if (!sha || !head) return { head, contains: false };
+  const seen = new Set(), stack = [head];
+  while (stack.length && seen.size < cap) {
+    const c0 = stack.pop();
+    if (seen.has(c0)) continue;
+    if (c0 === sha) return { head, contains: true };
+    seen.add(c0);
+    const r = await db.query(`SELECT hex(content) AS hex FROM scraper_git_object WHERE scraper_id = $1 AND sha = $2`, [scraperId, c0]);
+    if (!r.rows.length || r.rows[0].hex == null) continue;
+    const c = await readObject(new Map([[c0, hexToBytes(r.rows[0].hex)]]), c0);
+    if (c.type === 'commit') stack.push(...parseCommit(c.payload).parents);
+  }
+  return { head, contains: false };
+}
+
+/**
  * Merge a peer's repo (delivered as a bundle: objects + head) INTO local scraper `slug`.
  * Drives off the relation:
  *   - same / ahead  → no-op (we already have everything).

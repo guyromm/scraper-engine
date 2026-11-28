@@ -216,7 +216,8 @@ ok(planTableRanges({ maxRowid: 10, nowMs: 0, activating: new Set([1]),
   const deltas = (r) => r.actions.filter((a) => a.op === 'create' && a.delta);
   let st = base();
   ok(deltas(planTableRanges({ maxRowid: 2_100_500, rangeRows: rr, nowMs: 20 * M, live: live(st) })).length === 0, 'delta: not before deltaIntervalMs since the tail cut');
-  ok(deltas(planTableRanges({ maxRowid: 2_100_150, rangeRows: rr, nowMs: 40 * M, live: live(st) })).length === 0, 'delta: not with < deltaMinRows new rows');
+  ok(deltas(planTableRanges({ maxRowid: 2_100_000, rangeRows: rr, nowMs: 40 * M, live: live(st) })).length === 0, 'delta: not without new rows');
+  ok(deltas(planTableRanges({ maxRowid: 2_100_005, rangeRows: rr, nowMs: 40 * M, live: live(st) })).length === 2, 'delta: a slow table\'s 5 new rows go out once the cut is deltaIntervalMs old');
   let r = planTableRanges({ maxRowid: 2_100_500, rangeRows: rr, nowMs: 40 * M, live: live(st) });
   ok(deltas(r).length === 2 && deltas(r).every((a) => a.lo === 2_100_001 && a.hi === 2_100_500 && !a.closed), 'delta: first cut [tailHi+1..max], both flavors, open');
   ok(!r.actions.some((a) => a.op === 'retire'), 'delta: the tail is kept as is');
@@ -274,7 +275,8 @@ ok(planTableRanges({ maxRowid: 10, nowMs: 0, activating: new Set([1]),
   const plan = (st, mx, t, extra = {}) => planLegacyDelta({ maxRowid: mx, nowMs: t, live: live(st), ...extra });
   const creates = (r) => r.actions.filter((a) => a.op === 'create');
   let st = base();
-  ok(creates(plan(st, 590_150, 40 * M)).length === 0, 'legacy delta: < deltaMinRows past the cut → nothing');
+  ok(creates(plan(st, 590_000, 40 * M)).length === 0, 'legacy delta: no rows past the cut → nothing');
+  ok(creates(plan(st, 590_005, 40 * M)).length === 2, 'legacy delta: 5 rows past the cut, cut deltaIntervalMs old → a delta pair');
   ok(creates(plan(st, 600_000, 10 * M)).length === 0, 'legacy delta: whole seeds < deltaIntervalMs old → nothing');
   let r = plan(st, 600_000, 40 * M);
   ok(creates(r).length === 2 && creates(r).every((a) => a.lo === 590_001 && a.hi === 600_000 && a.delta && !a.closed),
@@ -307,8 +309,8 @@ ok(planTableRanges({ maxRowid: 10, nowMs: 0, activating: new Set([1]),
   r = plan(st, 601_400, 120 * M);
   ok(r.actions.filter((a) => a.op === 'retire').length === 2 && creates(r).every((a) => a.lo === 593_170 && a.hi === 601_400),
     'legacy delta: after a whole re-cut the stale pair retires; the new pair starts at min(new hi)+1');
-  // ...but not when fewer than deltaMinRows are past the new cut: the stale pair only retires
-  r = plan(st, 593_200, 120 * M);
+  // ...but not when no row is past the new cut: the stale pair only retires
+  r = plan(st, 593_169, 120 * M);
   ok(r.actions.filter((a) => a.op === 'retire').length === 2 && creates(r).length === 0, 'legacy delta: stale pair retired, nothing new to cut');
   // a half pair is retired and re-cut whole
   st = base(); apply(st, plan(st, 600_000, 40 * M).actions, 40 * M);

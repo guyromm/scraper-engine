@@ -28,9 +28,14 @@ while true; do
   if [ -z "$heads" ]; then say "peer-heads unavailable (Chrome/DB down?) — skipping"; sleep "$INTERVAL"; continue; fi
   [ "$(q "SELECT COUNT(*) FROM p2p_auto_pull WHERE slug='*' AND enabled=1")" = "0" ] && \
     P+=("NO trusted peer-wide auto-pull row — peer app upgrades will never flow (p2p:set-auto-pull peerId slug='*')")
+  # TRUSTED PEERS ONLY (2026-11-26). Since the public code room, peer-heads also lists strangers (any install that
+  # joins it). We only ever absorb app revs from peers with an enabled p2p_auto_pull row, so only those can need a
+  # merge here; a stranger's head is not ours to merge (pale-rook, an untrusted public peer, alarmed hourly on tiktok).
+  trusted=$(timeout 60 node "$DIR/tools/db.mjs" -tA "SELECT peer_label FROM p2p_auto_pull WHERE enabled=1 AND peer_label IS NOT NULL" 2>/dev/null | tr -d '\r')
   now=$(date +%s); newstate=""
   while IFS=$'\t' read -r who peer slug phead; do
     [ "$who" = "peer" ] || continue
+    printf '%s\n' "$trusted" | grep -qxF "$peer" || continue   # not a trusted peer (see above)
     lhead=$(echo "$heads" | awk -F'\t' -v s="$slug" '$1=="local" && $3==s {print $4; exit}')
     [ -z "$lhead" ] && continue                  # app not installed here — not ours to absorb
     [ "$phead" = "$lhead" ] && continue
@@ -39,6 +44,10 @@ while true; do
     # "peer at fbea2e1, ours 8035283" — fbea2e1 was our own parent.)
     repo="$DIR/apps/$slug"; [ "$slug" = "engine" ] && repo="$DIR"
     git -C "$repo" merge-base --is-ancestor "$phead" "$lhead" 2>/dev/null && continue
+    # ACROSS THE GRAFT (#185 cutover): our public root replaced the private tip recorded in p2p_code_graft.extra_parent.
+    # A peer still at (or behind) that old tip is already absorbed, though native git can't see it (no replace refs).
+    ep=$(q "SELECT extra_parent FROM p2p_code_graft WHERE app='$slug'")
+    [ -n "$ep" ] && git -C "$repo" merge-base --is-ancestor "$phead" "$ep" 2>/dev/null && continue
     key="$peer|$slug|$phead|$lhead"
     since=$(awk -F'\t' -v k="$key" '$1==k {print $2; exit}' "$STATE"); since=${since:-$now}
     newstate+="$key"$'\t'"$since"$'\n'

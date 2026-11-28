@@ -1,12 +1,12 @@
 {
  "format": 1,
- "epoch": 1,
+ "epoch": 2,
  "entries": [
   {
    "id": 0,
    "name": "baseline",
    "destructive": false,
-   "createdAt": "2026-11-24T15:50:54+02:00",
+   "createdAt": "2026-11-28T16:38:33+02:00",
    "spec": {
     "tables": {
      "_compute_asset": {
@@ -340,6 +340,18 @@
         "type": "TEXT",
         "notnull": 1,
         "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       },
+       "auth_remote_id": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "method": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "'GET'",
         "pk": 0
        }
       },
@@ -1200,6 +1212,178 @@
       },
       "uniques": []
      },
+     "queue_item": {
+      "columns": {
+       "remote_id": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 1
+       },
+       "item_id": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 2
+       },
+       "seq": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "channel": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "recipient": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "body": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "payload": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "status": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "'queued'",
+        "pk": 0
+       },
+       "outcome": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "reason": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "pulled_at": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       },
+       "attempted_at": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "done_at": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "reported_at": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "queue_remote": {
+      "columns": {
+       "id": {
+        "type": "INTEGER",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 1
+       },
+       "name": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "pull_url": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 0
+       },
+       "report_url": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "login_url": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "email": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "password": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "login_body_template": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "cursor": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "pull_limit": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "20",
+        "pk": 0
+       },
+       "every_minutes": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "30",
+        "pk": 0
+       },
+       "enabled": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "created_at": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
      "r_content_key": {
       "columns": {
        "id": {
@@ -2039,6 +2223,11 @@
       "table": "p2p_ingest_history",
       "ddl": "CREATE INDEX p2p_ingest_history_table_idx ON p2p_ingest_history(table_name, at DESC)",
       "sql": "create index p2p_ingest_history_table_idx on p2p_ingest_history(table_name, at desc)"
+     },
+     "queue_item_status_idx": {
+      "table": "queue_item",
+      "ddl": "CREATE INDEX queue_item_status_idx ON queue_item (status, channel, seq)",
+      "sql": "create index queue_item_status_idx on queue_item (status, channel, seq)"
      },
      "r_app_id_idx": {
       "table": "r",

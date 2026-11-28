@@ -152,6 +152,12 @@ chrome.alarms?.onAlarm.addListener((a) => {
           console.warn('[background] import-lists alarm was MISSING — re-armed');
         }
       });
+      chrome.alarms.get('queue-remotes', (ex) => {
+        if (!ex) {
+          chrome.alarms.create('queue-remotes', { periodInMinutes: 5, delayInMinutes: 2 });
+          console.warn('[background] queue-remotes alarm was MISSING — re-armed');
+        }
+      });
     } catch {}
   }
   if (a.name === 'register-collectors' && registrationBackend !== 'none') {
@@ -1132,10 +1138,11 @@ async function ensureWorkerTabsPresent() {
       if (walledMarkers.has('_w') && botWallCooldownActive('_w')) continue;
       let appTabs = [];
       try { appTabs = await chrome.tabs.query({ url: appPats }); } catch {}
-      if (!appTabs.length) { effortAppsMissing.push(r.slug); continue; }
       // PER SLOT, NOT PER APP (2026-10-21). "Missing" used to mean NO tab of the app at all, so after a bot wall
       // was cleared with one slot back (_w=3 collecting) the other two (_w=1, _w=2) were never relaunched. Each
       // enabled effort worker (as the launcher reads it, incl. this machine's allowed_workers) needs its #_w=<n> tab.
+      // NO ENABLED WORKER => NO TAB IS MISSING (2026-11-17): yad2 moved to dev-b (#214) and dev-a has every effort
+      // disabled; the bare "no tab of the app" test still asked for a relaunch every 2 min that launches nothing.
       try {
         const table = m.collection?.effortTable || ((m.tablePrefix || '') + 'collection_effort');
         const res = await workerRequest({ type: 'db:query',
@@ -1143,10 +1150,12 @@ async function ensureWorkerTabsPresent() {
         let want = (res?.rows || []).map((x) => Number(x.worker));
         const st = await chrome.storage.local.get('allowed_workers');
         if (st?.allowed_workers?.length) { const ok = new Set(st.allowed_workers.map(Number)); want = want.filter((w) => ok.has(w)); }
+        if (!want.length) continue;
+        if (!appTabs.length) { effortAppsMissing.push(r.slug); continue; }
         const have = new Set(appTabs.map((t) => Number((String(t.url || '').match(/[#&]_w=(\d+)/) || [])[1])).filter(Boolean));
         const gone = want.filter((w) => !have.has(w));
         if (gone.length) { console.warn(`[background] ${r.slug}: worker slot(s) ${gone.map((w) => '_w=' + w).join(',')} have no tab`); effortAppsMissing.push(r.slug); }
-      } catch {}
+      } catch { if (!appTabs.length) effortAppsMissing.push(r.slug); }   // effort table unreadable: keep the old no-tab rule
     }
     if (effortAppsMissing.length) {
       console.warn('[background] effort-table app(s) with NO worker tab → relaunching:', effortAppsMissing.join(','));
@@ -1198,6 +1207,9 @@ chrome.alarms.create('priority-lists', { periodInMinutes: 30, delayInMinutes: 3 
 // Import lists (import_remote rows → app tables, see src/offscreen/import-lists.js). Each remote keeps its own
 // every_minutes; this alarm only checks which are due. Cheap no-op when none is configured.
 chrome.alarms.create('import-lists', { periodInMinutes: 30, delayInMinutes: 4 });
+// Pull queues (queue_remote rows → queue_item, outcomes reported back; src/offscreen/queue-remote.js). Each remote keeps
+// its own every_minutes; this alarm only checks which are due, so finished outcomes go back within ~5 min.
+chrome.alarms.create('queue-remotes', { periodInMinutes: 5, delayInMinutes: 5 });
 chrome.alarms.create('cleanup-r', { periodInMinutes: 60 });
 // r BACKUP → BROWSER DOWNLOAD (2026-09-21, hourly 2026-09-22). Incremental export of new `r` rows to a
 // file on the HOST filesystem (off-OPFS — a backup in OPFS is worthless; see CLAUDE.md). Runs in the
@@ -1343,6 +1355,11 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     // offscreen module itself (import_remote_status:<id>, app_log import.fetch_failed).
     try { await ensureOffscreen(); await workerRequest({ type: 'import:run' }, 120000); }
     catch (e) { console.warn('[background] import-lists alarm failed:', e.message); }
+  } else if (alarm.name === 'queue-remotes') {
+    // Pull due queues and report outcomes (offscreen fetch). Failures are recorded and logged by the module itself
+    // (queue_remote_status:<id>, app_log queue.pull_failed / queue.report_failed).
+    try { await ensureOffscreen(); await workerRequest({ type: 'queue:run' }, 120000); }
+    catch (e) { console.warn('[background] queue-remotes alarm failed:', e.message); }
   } else if (alarm.name === 'compute') {
     // Run one incremental compute tick (per-app WASM jobs in the offscreen sandbox).
     try { await ensureOffscreen(); await workerRequest({ type: 'compute:tick' }, 300000); }
@@ -1503,6 +1520,12 @@ async function recoverDeadWorkerTabs() {
   // and spawning a duplicate FB tab ("2 FB, 0 WA"). Recover each app's worker back to ITS OWN base.
   let cfg; try { cfg = await workerRequest({ type: 'scraper:collection-config' }, 8000); } catch { cfg = null; }
   let apps = (cfg?.apps || []).filter(a => a.selfDrive && a.baseUrl);
+  // ATTRIBUTION USES EVERY SELF-DRIVE APP, RE-HOMING ONLY THE ACTIVE ONES (2026-11-17/18). The paused filter below
+  // also drops an app whose autocollect read merely TIMED OUT (fail-closed, 8 s). With facebook dropped, apps was
+  // [instagram]: the FB worker tab matched no app by host or marker, fell to the "adopt for the app needing a worker"
+  // fallback (apps.length === 1 → instagram), and was navigated to instagram.com/#_igw=1. FB lost its worker and IG
+  // got a duplicate (dev-a 11-17 21:35Z, 11-18 23:04Z). A tab that belongs to a known app is that app's, paused or not.
+  const allSelfDrive = apps.slice();
   // A PAUSED APP HAS NO WORKER TO RECOVER (2026-10-27). The launcher opens no tab while an app's
   // autocollect flag is off, but this path did not ask: a paused FB collector is "silent", so every 3 min
   // it re-homed whatever facebook.com tab was open (IG's login_sync tab) into an #_fbw worker, and the
@@ -1526,11 +1549,11 @@ async function recoverDeadWorkerTabs() {
   // navigated-away/error tab loses that signal, so fall back to the marker in its URL hash.
   const appForTab = (url) => {
     const h = hostOf(url);
-    let byHost = apps.find(a => h && (h === appHost(a) || h.endsWith('.' + appHost(a))));
+    let byHost = allSelfDrive.find(a => h && (h === appHost(a) || h.endsWith('.' + appHost(a))));
     if (byHost) return byHost;
     try {
       const params = new URLSearchParams((new URL(url).hash || '').replace(/^#/, ''));
-      return apps.find(a => params.has(a.workerHash || '_w')) || null;
+      return allSelfDrive.find(a => params.has(a.workerHash || '_w')) || null;
     } catch { return null; }
   };
 
@@ -1639,6 +1662,7 @@ async function recoverDeadWorkerTabs() {
       if (owner) appHasLiveWorker[owner.slug] = true;   // claim it so a 2nd dead tab won't double-adopt
     }
     if (!owner) continue;                         // still can't attribute → leave it alone (don't hijack)
+    if (paused.has(owner.slug)) continue;         // a paused (or unreadable) app's tab: not ours to re-home now
     const host = appHost(owner);
     const onOwnHost = (() => { const h = hostOf(url); return h && (h === host || h.endsWith('.' + host)); })();
     // AN HTTP ERROR PAGE IS NOT A chrome-error:// PAGE (2026-07-29).
@@ -2319,7 +2343,7 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
   // `log:` is relayed like the rest so APPS (collectors, dashboards) reach the unified app_log
   // through the same channel they already use for db:. Without it, logEvent() from app code is
   // silently dropped at the SW — the exact "logging that isn't there when you need it" failure.
-  if (msg.type.startsWith('db:') || msg.type.startsWith('snap:') || msg.type.startsWith('scraper:') || msg.type.startsWith('config:') || msg.type.startsWith('p2p:') || msg.type.startsWith('sync:') || msg.type.startsWith('priority:') || msg.type.startsWith('import:') || msg.type.startsWith('compute:') || msg.type.startsWith('log:') || msg.type.startsWith('backfill-') || msg.type.startsWith('rvolume:') || msg.type.startsWith('rbackup:') || msg.type === 'get-logs' || msg.type === 'get-status') {
+  if (msg.type.startsWith('db:') || msg.type.startsWith('snap:') || msg.type.startsWith('scraper:') || msg.type.startsWith('config:') || msg.type.startsWith('p2p:') || msg.type.startsWith('sync:') || msg.type.startsWith('priority:') || msg.type.startsWith('import:') || msg.type.startsWith('queue:') || msg.type.startsWith('compute:') || msg.type.startsWith('log:') || msg.type.startsWith('backfill-') || msg.type.startsWith('rvolume:') || msg.type.startsWith('rbackup:') || msg.type === 'get-logs' || msg.type === 'get-status') {
     (async () => {
       try {
         // ENABLING a scraper adds a NEW app whose collector must be registered NOW. The

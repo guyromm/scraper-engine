@@ -77,6 +77,14 @@
       "_why": {
         "config/search_topics.sql": "seed topic searches: one user's terms"
       }
+    },
+    "tiktok": {
+      "exclude": [
+        "config/targets.sql"
+      ],
+      "_why": {
+        "config/targets.sql": "seed creator accounts: one user's tracked accounts, not app code"
+      }
     }
   }
 }

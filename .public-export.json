@@ -1,0 +1,12 @@
+{
+  "source_tip": "cba1f4ac69de396ef7ea0696888f511705354a71",
+  "files": 317,
+  "rebased": [
+    {
+      "dir": "sql/migrations/",
+      "epoch": 2,
+      "fromId": 2,
+      "fromName": "queue_remote"
+    }
+  ]
+}

@@ -29,7 +29,11 @@ while true; do
   days=$(( (WIN_H + 23) / 24 ))
   # A query that FAILS must not read as "0 new items" (q() swallows errors → empty → :-0). The daily
   # summary only exists on a yad2 app rev with the manifest `aggregates` hook; without it, say THAT.
-  if [ "$(q "SELECT COUNT(*) FROM sqlite_master WHERE name='yad2_effort_daily'")" != "1" ]; then
+  # The existence check itself can fail (DB busy just after a restart): an empty answer is "query failed", not "missing".
+  has=$(q "SELECT COUNT(*) FROM sqlite_master WHERE name='yad2_effort_daily'")
+  if [ -z "$has" ]; then
+    P+=("yad2: yield UNMEASURED (query failed — DB busy/down?), not zero")
+  elif [ "$has" != "1" ]; then
     P+=("yad2: yad2_effort_daily missing — this yad2 app rev has no aggregates hook, so yad2 yield is UNMEASURED (not zero); pull the yad2 rev that adds it")
   else
   # The summary is built INCREMENTALLY from the snapshots (rowid cursors agg_wm:yad2_effort_daily:<src>).

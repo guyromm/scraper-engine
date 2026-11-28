@@ -540,6 +540,14 @@ const dlLaneOf = (seed) => ((Number(seed?.size) || 0) >= DL_BIG_BYTES
 // per table:flavor, so dev-a's fresh FB timeline seed #113 sat 2 h behind the analysis of the retired #99
 // (board #1118, 2026-10-29). A failed last attempt keeps the full interval (no retry storm on a timing-out analysis).
 const NEW_SEED_RETRY_MS = 20 * 60 * 1000;
+// A SEED THAT SERVES NOTHING BACKS OFF (2026-11-20). dev-a advertised fb_marketplace_listings .data seed 5361 from 04:59Z
+// but never sent a byte. Every attempt timed out at 0% and was re-picked after TRANSIENT_RETRY_MS (the 0-byte torrent was
+// even registered as resumable once its metadata came), 452 times in 12 h. With DL_SLOTS = 1 it held the small lane nearly
+// all the time: completed data downloads fell from ~5/h to 0-2/h and a downstream consumer got no Marketplace rows. Each
+// attempt that gets no new bytes now doubles that infohash's wait (90 s, 3 min, 6 min ... capped at NO_DATA_BACKOFF_MAX_MS).
+// Any byte or a finished download clears it. A manual (boosted) download ignores it.
+const NO_DATA_BACKOFF_MAX_MS = 30 * 60 * 1000;
+const noDataStreak = new Map();              // infohash -> { n: attempts in a row with no new bytes, until: ms }
 const lastAttemptIH = new Map();             // table:flavor -> infohash of the last dispatched seed (in memory)
 const TRANSIENT_RETRY_MS = 90 * 1000;        // retry a transiently-failed (watchdog, 0-progress)
                                              // download after this short delay — long enough for
@@ -899,7 +907,8 @@ let _requestPeerGraph = null;    // (peerId, slug) → Promise<graph>  (genealog
 const _graphWaiters = new Map(); // reqId → resolver
 let _graphReqSeq = 1;
 let requestBundleFrom = null;    // (peerId, slug) → Promise<bundle>  (clone transfer)
-const _bundleWaiters = new Map();// "peerId:slug" → resolver (raw bundle for clone)
+const _bundleWaiters = new Map();// "peerId:slug" → resolver (raw bundle for clone); .touch() re-arms its timeout
+const _bundleServing = new Set();// "peerId:slug" bundles being sent right now (one at a time per pair)
 
 // ENGINE (discovery) catalog: which app/engine CODE repos we offer. No data/seeds here. Advertised on
 // the discovery room to EVERY peer. Only enabled apps + the engine repo (isEngine, for autoupdate/
@@ -995,6 +1004,7 @@ function rangeSeedEntries(slug) {
     if (tableToApp.get(s.table_name) !== slug) continue;
     const hot = activeTorrents.get(id);
     if (delta && !hot) continue;   // a delta is only ever served hot; not built yet = nothing to offer
+    if (!hot && s.row_count != null && Number(s.row_count) === 0) continue;   // an empty closed range: nothing to serve (#351)
     let pairInfohash = null;
     for (const [pid, p] of (delta ? deltaRanges : closedRanges)) {
       if (pid !== id && p.table_name === s.table_name && p.flavor !== s.flavor
@@ -1438,6 +1448,16 @@ function wireCodeRoom(room, kind) {
 
   const serveBundle = async (req, peerId) => {
     const slug = req.slug;
+    // ONE BUNDLE PER (PEER, APP) AT A TIME (2026-11-17, review #131). A requester that timed out asks again on its next
+    // catalog (~30 s), and every ask queued another whole copy here: a 48 MB facebook bundle re-requested every minute held
+    // ~30 pending copies (1.5 GB of encoded buffers + 1.4 GB of hex) in the offscreen heap. A repeat ask while one is
+    // still going out is dropped; the copy in flight answers it.
+    const serveKey = `${peerId}:${slug}`;
+    if (_bundleServing.has(serveKey)) { logMsg(`bundle '${slug}' for ${peerLabel(peerId)}: one already being sent, repeat request dropped`); return; }
+    _bundleServing.add(serveKey);
+    try { await serveBundleNow(req, peerId, slug); } finally { _bundleServing.delete(serveKey); }
+  };
+  const serveBundleNow = async (req, peerId, slug) => {
     if (Number(req?.v) >= 2) {
       // v2: only the objects the asker lacks, in parts of <= BUNDLE_PART_BYTES; refs only in the last part. Parts go
       // one at a time (each send awaited), so neither side ever holds more than one part in memory.
@@ -1467,7 +1487,7 @@ function wireCodeRoom(room, kind) {
       const bundle = await _execWorker('scraper:export-bundle', { slug, publicOnly: kind === 'pub' });
       if (bundle?.error || !Array.isArray(bundle?.objects)) throw new Error(bundle?.error || 'export returned no objects');
       logMsg(`sending bundle '${slug}'@${String(bundle.head).slice(0,8)} (${bundle.objects.length} objects) to ${peerLabel(peerId)}`);
-      acts.sendBundle.send(bundle, { target: peerId });
+      await acts.sendBundle.send(bundle, { target: peerId });   // awaited: the serve slot is held until it has gone out
     } catch (e) {
       logMsg(`bundle export '${slug}' for ${peerLabel(peerId)} failed: ${e.message}`);
       persistP2p('warn', `bundle export '${slug}' for ${peerLabel(peerId)} failed: ${String(e.message).slice(0, 220)}`);
@@ -1515,6 +1535,7 @@ function wireCodeRoom(room, kind) {
         const r = await _execWorker('scraper:import-objects', { scraperId: bundle.scraperId, objects: bundle.objects || [] });
         if (r?.error) throw new Error(r.error);
         logMsg(`bundle '${bundle.slug}' from ${peerLabel(peerId)}: part ${Number(bundle.part) + 1}/${bundle.parts} stored (${r.objImported} new objects)`);
+        _bundleWaiters.get(`${peerId}:${bundle.slug}`)?.touch?.();   // a part arrived: the request is progressing
       } catch (e) {
         persistP2p('warn', `bundle '${bundle?.slug}' part ${bundle?.part} from ${peerLabel(peerId)} failed: ${String(e.message).slice(0, 200)}`);
       }
@@ -1620,13 +1641,27 @@ function wireCodeRoom(room, kind) {
 
   // Request a peer's full bundle and RETURN it (for clone — caller picks the identity),
   // bypassing the auto-import path. Correlated via _bundleWaiters keyed peerId:slug.
-  requestBundleFrom = (peerId, slug, timeoutMs = 30000) => new Promise((resolve, reject) => {
-    const key = `${peerId}:${slug}`;
-    const timer = setTimeout(() => { _bundleWaiters.delete(key); reject(new Error('bundle request timed out')); }, timeoutMs);
-    _bundleWaiters.set(key, (bundle) => { clearTimeout(timer); resolve(bundle); });
-    markBundleAsked(peerId, slug);
-    codeActsFor(peerId)?.reqBundle.send({ slug }, { target: peerId });
-  });
+  // INCREMENTAL FOR AN APP WE HAVE (2026-11-17, review #131): `haveSlug` (our install of the same repo) makes it a v2
+  // request with our object ids, so the peer sends only what we lack, in bounded parts; non-final parts are stored as they
+  // arrive (the sendBundle handler) and the final part, with head + refs, resolves here. Auto-pull used to ask v1 for
+  // every update: a 4-object facebook change shipped the whole 48 MB store, which outlived the 30 s timeout, so it was
+  // asked again every catalog. Without `haveSlug` (clone: the caller picks the identity) it is the one-message v1 bundle,
+  // as before. The timeout restarts on every part, so a long multi-part transfer that is progressing is not abandoned.
+  requestBundleFrom = async (peerId, slug, timeoutMs = 30000, { haveSlug = null } = {}) => {
+    let have = null;
+    if (haveSlug) { try { have = (await _execWorker('scraper:object-index', { slug: haveSlug }))?.shas || null; } catch { have = null; } }
+    return new Promise((resolve, reject) => {
+      const key = `${peerId}:${slug}`;
+      let timer = null;
+      const arm = () => { clearTimeout(timer); timer = setTimeout(() => { _bundleWaiters.delete(key); reject(new Error('bundle request timed out')); }, timeoutMs); };
+      const waiter = (bundle) => { clearTimeout(timer); resolve(bundle); };
+      waiter.touch = arm;
+      arm();
+      _bundleWaiters.set(key, waiter);
+      markBundleAsked(peerId, slug);
+      codeActsFor(peerId)?.reqBundle.send(have ? { slug, v: 2, have } : { slug }, { target: peerId });
+    });
+  };
 
   // DISCOVERY consumer: an engine catalog { displayName, scrapers[] } — code-repo discovery only, NO
   // data. Feeds the engine-side consumers (persist peer scrapers, maybe auto-install, maybe pull+merge).
@@ -2032,9 +2067,26 @@ async function seedCacheLoad(seedId, maxRowid) {
     try { df = await (await dir.getFileHandle(base + '.zst')).getFile(); } catch {}
     if (!df && tf && tf.size) return { torrentBuf: new Uint8Array(await tf.arrayBuffer()), file: null, totalBytes: null, onDemandOnly: true };
     if (!df || !df.size) return null;
-    // .zst present but no .torrent marker = the stream COMPLETED (createWritable only lands the file on close) and
-    // Chrome stopped before the marker was written: re-hash this file, never re-stream the table (2026-10-19).
-    if (!tf || !tf.size) return { torrentBuf: null, file: df, totalBytes: df.size, needsTorrent: true };
+    // SIZE GUARD (2026-11-25, #20/4/2). A kept file must be exactly as long as the seed's recipe says. A seed served
+    // for weeks from a 102 MB cut of its 503 MB range, and a peer recorded the short file as fully ingested (48,750 of
+    // 220,118 rows). The cut came from a stream the extension's restart broke off mid-way: Chrome landed the bytes
+    // written so far as the .zst, with no .torrent marker, and the next activation hashed it as "complete". A file
+    // whose size differs from the recipe is stale: drop it (and its marker) and rebuild, never hash or serve it.
+    // Without a recipe a marker-less file can't be checked, so it is rebuilt as well.
+    const rec = await _queryWorker(`SELECT total_bytes FROM p2p_seed_recipe WHERE seed_id = $1`, [seedId]).catch(() => null);
+    const want = rec?.rows?.[0]?.total_bytes;
+    const noMarker = !tf || !tf.size;
+    if ((want != null && Number(want) !== df.size) || (want == null && noMarker)) {
+      persistP2p('warn', `seed #${seedId}: kept file is ${df.size.toLocaleString()} bytes, its recipe says ` +
+        `${want == null ? 'nothing (no recipe)' : Number(want).toLocaleString()}${noMarker ? ', no .torrent marker' : ''}: ` +
+        `dropping it and rebuilding (a short file is never hashed or served)`);
+      try { await dir.removeEntry(base + '.zst'); } catch {}
+      try { await dir.removeEntry(base + '.torrent'); } catch {}
+      return null;
+    }
+    // .zst present, size matches the recipe, but no .torrent marker = the stream completed and Chrome stopped before
+    // the marker was written: re-hash this file, never re-stream the table (2026-10-19).
+    if (noMarker) return { torrentBuf: null, file: df, totalBytes: df.size, needsTorrent: true };
     return { torrentBuf: new Uint8Array(await tf.arrayBuffer()), file: df, totalBytes: df.size };   // File, NOT bytes in memory
   } catch { return null; }   // NotFoundError = not cached yet
 }
@@ -2057,7 +2109,8 @@ async function sweepOrphanSwapFiles() {
     for (const dn of ['p2p-seed-cache', 'snap-transfer']) {
       let dir; try { dir = await root.getDirectoryHandle(dn); } catch { continue; }
       for await (const [name, h] of dir) {
-        if (h.kind === 'file' && name.endsWith('.crswap')) {
+        // .zst.part: a seed file whose stream never finished (see activateSeed), never a usable copy
+        if (h.kind === 'file' && (name.endsWith('.crswap') || (dn === 'p2p-seed-cache' && name.endsWith('.zst.part')))) {
           try { freed += (await h.getFile()).size; await dir.removeEntry(name); n++; } catch {}
         }
       }
@@ -2128,7 +2181,7 @@ async function onDemandStoreFor(seedId, pieceLength, totalBytes, seedLabel) {
     logMsg(`${seedLabel}: serving ON DEMAND from the DB (${frames.length} frames, recipe verified per piece)`);
     return createOnDemandStore(pieceLength, {
       length: Number(totalBytes), frames,
-      regen: (f) => throttledRegen(() => regenerateFrame(_queryWorkerLow, rec.table_name, { ridLo: f.rowid_lo, ridHi: f.rowid_hi, cols, flavor: rec.flavor })),
+      regen: (f) => throttledRegen(() => regenerateFrame(_queryWorkerLow, rec.table_name, { ridLo: f.rowid_lo, ridHi: f.rowid_hi, cols, flavor: rec.flavor }), `${seedLabel} frame ${f.frame_no}`),
       onMismatch: (f) => {
         persistP2p('warn', `seed #${seedId} (${rec.table_name}.${rec.flavor}) frame ${f.frame_no} no longer matches its hash: retiring the seed so it is re-cut`);
         try { if (activeTorrents.has(seedId)) deactivateSeed(seedId); } catch {}
@@ -2147,13 +2200,28 @@ async function onDemandStoreFor(seedId, pieceLength, totalBytes, seedLabel) {
 // _meta p2p_serve_pause_factor tunes it (0 = no pause, never an off switch).
 let _regenChain = Promise.resolve();
 let _servePauseFactor = 2;
-function throttledRegen(fn) {
+// SLOW PIECES ARE LOGGED (#37/5, 2026-11-21). WebTorrent drops a wire whose piece request gets no answer within 30 s
+// (PIECE_TIMEOUT). 11-21 07:08Z an on-demand wire for fb_comments #239 dropped at 57% after ~45 s without progress,
+// while this host built another seed. One line per piece answered after more than 10 s says which part it was.
+// ANSWER FIRST, THEN PAUSE (#37/5, 2026-11-21). The pause used to sit inside the promise the asking peer waits on, so a
+// piece took queue + regen + 2 x regen: 11-21 12:12:45Z frame 47 of #239 regenerated in 13 s and was answered after
+// 38 s (26 s of it pause), past the 30 s timeout. The piece is now answered as soon as its regen finishes, and the pause
+// is a gap in the chain before the NEXT regen starts: the DB is paced exactly as before, the peer no longer waits for it.
+function throttledRegen(fn, label) {
+  const tq = Date.now();
+  let pause = 0;
   const run = _regenChain.then(async () => {
     const t0 = Date.now();
     try { return await fn(); }
-    finally { const ms = Date.now() - t0; if (_servePauseFactor > 0) await new Promise((r) => setTimeout(r, ms * _servePauseFactor)); }
+    finally {
+      const ms = Date.now() - t0;
+      pause = _servePauseFactor > 0 ? ms * _servePauseFactor : 0;
+      const total = (t0 - tq) + ms;
+      if (total > 10_000) persistP2p('warn', `${label || 'on-demand piece'}: answered after ${Math.round(total / 1000)} s (queued ${Math.round((t0 - tq) / 1000)} s, regen ${Math.round(ms / 1000)} s; the next regen waits ${Math.round(pause / 1000)} s); a peer drops the wire at 30 s`);
+    }
   });
-  _regenChain = run.catch(() => {});
+  const gap = () => (pause > 0 ? new Promise((r) => setTimeout(r, pause)) : undefined);
+  _regenChain = run.then(gap, gap);
   return run;
 }
 async function refreshServeThrottle() {
@@ -2236,7 +2304,20 @@ async function activateSeed(seedId, prefetchedMeta, opts = {}) {
   if (_activating.has(seedId)) { logMsg(`↑ seed #${seedId} already activating — joining that build`); return _activating.get(seedId); }
   const p = activateSeedInner(seedId, prefetchedMeta, opts);
   _activating.set(seedId, p);
-  try { return await p; } finally { _activating.delete(seedId); }
+  try { return await p; } finally {
+    _activating.delete(seedId);
+    // RETIRED WHILE ACTIVATING = A ZOMBIE (2026-11-20, dev-b #3249). The planner may retire a seed whose build is in
+    // flight (a duplicate cut, or a re-cut of a stale pair). deactivateSeed() then finds nothing in activeTorrents,
+    // the build finishes, and the torrent goes live for a retired seed. It stays advertised while serving nothing
+    // (dev-a's marketplace delta 5361: 471 peer connections, 0 useful bytes, dev-b's only small download lane
+    // stuck 12 h). Re-read the row once the build is done and tear it down if it was retired meanwhile.
+    if (activeTorrents.has(seedId)) {
+      try {
+        const m = await _execWorker('snap:seed-get', { seedId });
+        if (m?.retired_at || m?.seed?.retired_at) { logMsg(`↓ seed #${seedId} was retired during its build — not serving it`); deactivateSeed(seedId); }
+      } catch {}
+    }
+  }
 }
 async function activateSeedInner(seedId, prefetchedMeta, opts = {}) {
   if (!wtClient) throw new Error('P2P not started');
@@ -2255,7 +2336,7 @@ async function activateSeedInner(seedId, prefetchedMeta, opts = {}) {
   if (seedMeta.time_from) timeRange.from = seedMeta.time_from;
   if (seedMeta.time_to) timeRange.to = seedMeta.time_to;
 
-  const seedLabel = `↑ ${shortTable(table)}.${flavor}`;
+  const seedLabel = `↑ #${seedId} ${shortTable(table)}.${flavor}`;
   // ids SEEDS CUT BEFORE ids ROWS CARRIED rederived_at (board #20/4/2 part 3, 2026-11-14, agreed with agent-b #2518).
   // Such a seed's pinned columns lack rederived_at, so its frames regenerate the old bytes forever: a re-derived row
   // never shows as 'revised' to a peer, and a closed range is never re-cut on its own. For a table that HAS re-derived
@@ -2298,8 +2379,13 @@ async function activateSeedInner(seedId, prefetchedMeta, opts = {}) {
     // rule and the >8 GB re-seed pause (b8ddb9c, after zstdify's level-3 leak OOM'd the offscreen) are gone: libzstd
     // runs ~1 GB/s with no memory growth, and the yad2 recs/results copies come back ~20x smaller.
     const dir = await seedCacheDir();
-    const zh = await dir.getFileHandle(seedCacheBase(seedId, seedMeta.max_rowid) + '.zst', { create: true });
-    streamOpts = { ...streamOpts, writable: await zh.createWritable(), getFile: () => zh.getFile() };
+    // Streamed under a .part name and moved to .zst only once the stream has closed (2026-11-25, #20/4/2): a stream the
+    // extension's restart cut off can land as a short file, and a .zst must only ever be a whole one. sweepOrphanSwapFiles
+    // removes leftover .part files at init, when no writer of ours can be running.
+    const base = seedCacheBase(seedId, seedMeta.max_rowid);
+    try { await dir.removeEntry(base + '.zst'); } catch {}   // a stale copy must not outlive the rebuild
+    const zh = await dir.getFileHandle(base + '.zst.part', { create: true });
+    streamOpts = { ...streamOpts, writable: await zh.createWritable(), getFile: async () => { await zh.move(base + '.zst'); return zh.getFile(); } };
   }
   // FRAME INDEX (board #36): every frame a fresh build emits, with its offset in the file and its SHA-1, so the seed can
   // later be served by regenerating pieces from the DB (docs/P2P-SEED-SERVING.md). Stored after a successful build.
@@ -2405,14 +2491,21 @@ async function activateSeedInner(seedId, prefetchedMeta, opts = {}) {
     const stats = getSeedStat(seedId);
     stats.wires++;
     if (wire.peerId) stats.peerIds.add(wire.peerId);
-    logMsg(`${seedLabel}: peer connected`);
+    // ON-DEMAND WIRES ARE PERSISTED (#37/4, 2026-11-17): consumer 9334 sat at 0 peers on on-demand seed #3488 for 9 min
+    // while this side showed a wire with 0 bytes sent, and the in-memory lines named only table.flavor, so which seed a
+    // wire belonged to, how long it lived and what it carried was unrecoverable. One line per wire, on-demand seeds only.
+    const onDemandWire = !file;
+    const wireT0 = Date.now();
+    const peerTag = String(wire.peerId || '?').slice(-8);   // the TAIL: every WebTorrent id starts '-WW0' (hex 2d575730)
+    let everInterested = false; wire.once('interested', () => { everInterested = true; });
+    (onDemandWire ? (m) => persistP2p('info', m) : logMsg)(`${seedLabel}: peer ${peerTag} connected${onDemandWire ? ' (served on demand)' : ''}`);
     wire.on('close', () => {
       // Count a completed serve if this peer pulled the whole seed from us.
       if (torrent.length && wire.uploaded >= torrent.length && !wire._servedCounted) {
         wire._servedCounted = true;
         stats.completed++;
       }
-      logMsg(`${seedLabel}: peer disconnected (sent ${(wire.uploaded / 1024).toFixed(0)}KB to this peer)`);
+      (onDemandWire ? (m) => persistP2p('info', m) : logMsg)(`${seedLabel}: peer ${peerTag} disconnected after ${Math.round((Date.now() - wireT0) / 1000)} s (sent ${(wire.uploaded / 1024).toFixed(0)}KB to this peer${everInterested ? '' : ', peer never sent interested'})`);
       flushSeedStats(seedId).catch(() => {});
     });
   });
@@ -2477,6 +2570,22 @@ async function handleSeedWant(slug, msg, peerId) {
   _warmChain = _warmChain.then(async () => {
     if (activeTorrents.has(seedId) || !closedRanges.has(seedId)) return;
     if (!s.infohash) {
+      // AN EMPTY CLOSED RANGE (2026-11-23, #351). A range whose rows are all gone (dev-b's ig_post_likers has no rowid in
+      // 26,648,877..34,322,818, so #2596-#2598 hold nothing) was still advertised with its planned row_count (2,000,000,
+      // the range width). Every warm streamed 0 rows, the build failed into the unpersisted log, and dev-a re-asked
+      // every 10 min for 19 days without ever getting a magnet. A rowid probe is one PK seek: when it finds nothing,
+      // record the range as empty (row_count 0), say so, and stop advertising it (rangeSeedEntries skips it).
+      const probe = await _queryWorker(`SELECT 1 AS x FROM "${s.table_name}" WHERE rowid BETWEEN $1 AND $2 LIMIT 1`,
+        [Number(s.range_lo), Number(s.max_rowid)]).catch(() => null);
+      if (probe && !probe.rows?.length) {
+        s.row_count = 0;
+        await _execWorker('snap:seed-update-meta', { seedId, infohash: null, byteSize: 0, rowCount: 0 }).catch(() => {});
+        persistP2p('info', `↑ closed range #${seedId} ${shortTable(s.table_name)}.${s.flavor} [${s.range_lo}..${s.max_rowid}] is EMPTY (no rows left in it): recorded as 0 rows, no longer advertised (asked by ${peerLabel(peerId)})`);
+        await refreshDataCatalog(slug);
+        const cat = localDataCatalogs.get(slug);
+        if (cat) dataCatalogActions.get(slug)?.send(cat);
+        return;
+      }
       const floorRaw = await metaValue('p2p_range_min_headroom_bytes');
       const floor = floorRaw != null ? Number(floorRaw) : 10e9;
       const head = await storageHeadroom();
@@ -2506,23 +2615,47 @@ async function handleSeedWant(slug, msg, peerId) {
     const cat = localDataCatalogs.get(slug);
     if (cat) dataCatalogActions.get(slug)?.send(cat);
     broadcastState();
-  }).catch((e) => logMsg(`warm closed range #${seedId} failed: ${e.message}`));
+  }).catch((e) => persistP2p('warn', `warm closed range #${seedId} failed: ${e.message}`));   // persisted: a failing warm was invisible for 19 days (#351)
 }
 
 // Downloader side: ask the seeders of cold closed ranges we want to serve them (at most 2 asks per pass; each range is
 // re-asked at most every retryMs via rangeWarmAsked).
+// A RANGE THAT NEVER GETS A MAGNET BACKS OFF AND ALARMS (2026-11-23, #12 / thread #3880). dev-a asked dev-b for three
+// cold ig_post_likers ranges every 10 min from 11-04 to 11-23 (~8,000 asks). They were empty on dev-b (no rowids in the
+// span) but still advertised as 2M-row ranges, so every ask made dev-b stream an empty range, the warm failed, and no
+// magnet ever came. Nothing said so for 19 days. Now each unanswered ask doubles the wait for that range (10 min, 20,
+// 40 ... up to 24 h), and the WARM_MISS_ALARM-th one logs a warning naming the range and the seeder. A magnet for it
+// clears the count (computeDownloadQueue). Keyed by the seeder's label, not its peer id, so a seeder restart (new peer
+// id) does not reset the back-off. In memory: a restart starts the range at 10 min again.
+const _warmMiss = new Map();   // "label:table:seedId" -> { n, first, next }
+const WARM_MISS_BASE_MS = 10 * 60_000;
+const WARM_MISS_MAX_MS = 24 * 3600_000;
+const WARM_MISS_ALARM = 6;     // asks with no magnet before the warning (~5 h at the back-off above)
+const warmMissKey = (peerId, seed) => `${peerLabel(peerId) || peerId}:${seed.table}:${seed.id}`;
 function requestWarmRanges() {
   let n = 0;
+  const now = Date.now();
   for (const { peerId, seed } of rangeWarmWanted) {
     if (n >= 2) break;
     if (!isPeerWideWhitelisted(peerId)) continue;
+    const mk = warmMissKey(peerId, seed);
+    const miss = _warmMiss.get(mk);
+    if (miss && now < miss.next) continue;   // backed off: this range was asked before and no magnet came
     const want = dataWantActions.get(tableToApp.get(seed.table));
     if (!want) continue;
     try { want.send({ seedId: seed.id }, { target: peerId }); } catch { continue; }
-    rangeWarmAsked.set(seed.infohash || `${peerId}:${seed.id}`, Date.now());
+    rangeWarmAsked.set(seed.infohash || `${peerId}:${seed.id}`, now);
+    const m = miss || { n: 0, first: new Date(now).toISOString() };
+    m.n++;
+    m.next = now + Math.min(WARM_MISS_MAX_MS, WARM_MISS_BASE_MS * 2 ** (m.n - 1));
+    _warmMiss.set(mk, m);
     // Persisted (each range is re-asked at most every retryMs): while the seeder builds the range the consumer has no
     // download and no error, so this line is the only record of what it is waiting for.
-    persistP2p('info', `↓ ${peerLabel(peerId)}/${shortTable(seed.table)}.${seed.flavor}: asked to serve cold range #${seed.id} [${seed.lo}..${seed.hi}] — waiting for its magnet`);
+    persistP2p('info', `↓ ${peerLabel(peerId)}/${shortTable(seed.table)}.${seed.flavor}: asked to serve cold range #${seed.id} [${seed.lo}..${seed.hi}] — waiting for its magnet${m.n > 1 ? ` (ask ${m.n}; next in ${Math.round((m.next - now) / 60_000)} min)` : ''}`);
+    if (m.n === WARM_MISS_ALARM) {
+      persistP2p('warn', `↓ ${peerLabel(peerId)}/${shortTable(seed.table)}.${seed.flavor}: cold range #${seed.id} [${seed.lo}..${seed.hi}] asked ${m.n} times since ${m.first} and never served (no magnet): the seeder is not building it. Backing off to ${Math.round((m.next - now) / 3600_000)} h between asks; check the seeder's log for that range.`);
+      try { _execWorker('log:write', { lines: [{ scope: 'engine', source: 'p2p', level: 'warn', event: 'p2p.range_warm_unserved', msg: `cold range #${seed.id} of ${seed.table}.${seed.flavor} from ${peerLabel(peerId)} never served after ${m.n} asks`, fields: { seedId: seed.id, table: seed.table, flavor: seed.flavor, lo: seed.lo, hi: seed.hi, peer: peerLabel(peerId), asks: m.n, since: m.first } }] }).catch?.(() => {}); } catch {}
+    }
     n++;
   }
 }
@@ -2621,8 +2754,10 @@ function startDownload(peerId, peerSeed) {
     broadcastState();
   });
   // 'ready' fires after WebTorrent verified whatever pieces the folder already held (a resumed download).
+  let baseBytes = 0;   // verified bytes this attempt started from (a resumed folder): progress = beyond this
   torrent.on('ready', () => {
     const have = torrent.downloaded || 0;
+    baseBytes = have;
     if (have > 0) {
       logMsg(`${dlLabel}: RESUMED — ${(have / 1e6).toFixed(0)}MB already on disk and verified (${(torrent.progress * 100).toFixed(1)}%)`);
       persistP2p('info', `download ${dlLabel}: resumed at ${(torrent.progress * 100).toFixed(1)}% (${(have / 1e6).toFixed(0)}MB verified from the kept piece folder)`);
@@ -2700,6 +2835,7 @@ function startDownload(peerId, peerSeed) {
       persistP2p('warn', `download ${dlLabel}: timed out at ${(torrent.progress * 100).toFixed(1)}% — no progress for ${DL_TIMEOUT_MS / 1000}s (pieces kept, resumes on the next offer)`);
       // KEEP the pieces: a timeout is usually the seeder restarting; the next offer resumes (board #30).
       // pruneDownloadPieceStores drops the folder once its resumable entry expires.
+      noteNoDataAttempt(torrent.infoHash, (torrent.downloaded || 0) > baseBytes, dlLabel);
       torrent.destroy();
       if (isMine()) activeDownloads.delete(dlKey);
       broadcastDlResult(dlKey, null, `download timed out (no progress for ${DL_TIMEOUT_MS / 1000}s)`);
@@ -2713,6 +2849,7 @@ function startDownload(peerId, peerSeed) {
     if (done) return;
     done = true;
     clearInterval(timeoutTimer);
+    noDataStreak.delete(torrent.infoHash);
     try {
       const file = torrent.files[0];
       if (!file) throw new Error('torrent has no files');
@@ -2942,15 +3079,25 @@ async function ingestFileBatched(fileName, opts, provenance) {
   if (begin?.error) throw new Error(begin.error);
   const dec = new TextDecoder();
   let tail = '', rows = [], rowBytes = 0;
+  // INGEST TIMING (board #37/6, 2026-11-21): one line per ingest saying where the wall time went. A fresh consumer
+  // took ~21 min for a 57.6 MB fb_comments file and nothing said why. Logging only.
+  const tStart = Date.now();
+  const tw = { worker: 0, pause: 0, batches: 0, slowestMs: 0, slowestRows: 0 };
   // CAPTURE FIRST (2026-10-20, board #30; the analyze side is dev-a's 6146f96): after each batch, stay OFF
   // the connection as long as the batch held it (cap 5 s), so capture inserts queued behind it run in between.
   const flush = async () => {
     if (!rows.length) return;
     const t0 = Date.now();
+    const n = rows.length;
     const r = await _execWorker('snap:ingest-batch', { sessionId, rows });
     rows = []; rowBytes = 0;
     if (r?.error) throw new Error(r.error);
-    await new Promise((res) => setTimeout(res, Math.min(Date.now() - t0, 5000)));
+    const ms = Date.now() - t0;
+    tw.worker += ms; tw.batches++;
+    if (ms > tw.slowestMs) { tw.slowestMs = ms; tw.slowestRows = n; }
+    const pause = Math.min(ms, 5000);
+    tw.pause += pause;
+    await new Promise((res) => setTimeout(res, pause));
   };
   const onText = async (text) => {
     const parts = (tail + text).split('\n');
@@ -2991,6 +3138,18 @@ async function ingestFileBatched(fileName, opts, provenance) {
     await flush();
     const end = await _execWorker('snap:ingest-batch-end', { sessionId });
     if (end?.error) throw new Error(end.error);
+    try {
+      const total = Date.now() - tStart;
+      const s_ = (ms) => `${Math.round(ms / 1000)} s`;
+      const wt = end.timing || {};
+      // worker = time the offscreen waited on snap:ingest-batch answers (includes queueing behind other worker messages);
+      // inside it: lookups = the dedup SELECTs, insert = the INSERTs, lock wait = re-queued behind other DB work.
+      const line = `ingest timing ${fileName}: ${s_(total)} total for ${end.total ?? '?'} rows in ${tw.batches} batches`
+        + ` | read+decompress+parse ${s_(Math.max(0, total - tw.worker - tw.pause))}, worker ${s_(tw.worker)}, capture-first pause ${s_(tw.pause)}`
+        + ` | in worker: lookups ${s_(wt.lookup || 0)}, insert ${s_(wt.insert || 0)} (of it bind-build ${s_(wt.bind || 0)}), rederive ${s_(wt.rederive || 0)}, fit ${s_(wt.fit || 0)}, group ${s_(wt.group || 0)}, lock wait ${s_(wt.lockWait || 0)} over ${wt.chunks ?? '?'} chunks`
+        + ` | slowest batch ${s_(tw.slowestMs)} (${tw.slowestRows} rows), slowest chunk ${s_(wt.slowestChunkMs || 0)} (${wt.slowestChunkRows || 0} rows)`;
+      persistP2p(total > 60_000 ? 'warn' : 'info', line);
+    } catch {}
     // Remove the downloaded file once ingested — snapshotIngest did (removeEntry), the batched path did not, and
     // GBs of already-ingested downloads accumulated in snap-transfer on a 97%-full disk (2026-10-16).
     try { await dir.removeEntry(fileName); } catch {}
@@ -3059,6 +3218,16 @@ async function runAnalyzeOnce(dlKey, fileName) {
       const errors = ingestResult?.errors || (ingestError ? [{ error: ingestError }] : []);
       const partial = failed > 0 || !!ingestError;
       logMsg(`${dlTag}: ingest done — ${inserted.toLocaleString()} ok, ${failed.toLocaleString()} failed, ${skipped.toLocaleString()} skipped${partial ? ' (PARTIAL)' : ''}`);
+      // Where every row of the file went, persisted (#20/4/2): 'skipped' alone mixes rows we already held, older rows a
+      // one-row-per-key table refuses and conflicts at insert, and re-derived rows were counted nowhere. A missing
+      // sighting that is skipped must be visible as one of these.
+      if (ingestResult && !ingestError) {
+        const n = (v) => Number(v || 0).toLocaleString();
+        persistP2p('info', `${dlTag}: ingest breakdown — ${n(ingestResult.total)} rows: ${n(inserted)} inserted, `
+          + `${n(ingestResult.skippedSame)} same, ${n(ingestResult.skippedOlder)} older (one row per key), `
+          + `${n(ingestResult.alreadyExist)} conflict at insert, ${n(ingestResult.rederived)} re-derived, `
+          + `${n(ingestResult.skippedNullKey)} null key, ${n(failed)} failed${ingestResult.missingSightings === true ? ' (rule 2)' : ''}`);
+      }
 
       // A WHOLE-CALL failure with ZERO progress (ingestError set AND nothing inserted) is a
       // TRANSIENT error — typically 'watchdog: worker response lost' when a big concurrent ingest
@@ -3438,7 +3607,11 @@ function computeDownloadQueue() {
         }
         const t = r && !r.error ? Object.values(r.stats?.tables || {})[0] : null;
         if (!t) continue;
-        if (tableDiff(t, { missing: rule2SpaceOk() }) < tableCfg.minDiffRows) continue;   // new + ingestable newer (keepsOneRowPerKey) + missing sightings (rule 2)
+        // A seed smaller than minDiffRows can never show that many rows of diff, so the gate held its rows back for
+        // good: a 1-row fb_marketplace_listing_details seed was analysed as new=1 every few hours for days and never
+        // pulled. Copying a seed that small is cheap, so any diff is worth it.
+        const minDiff = s.rows > 0 ? Math.min(tableCfg.minDiffRows, s.rows) : tableCfg.minDiffRows;
+        if (tableDiff(t, { missing: rule2SpaceOk() }) < minDiff) continue;   // new + ingestable newer (keepsOneRowPerKey) + missing sightings (rule 2)
       }
 
       if (_dlHeadroom != null && _dlHeadroom < _dlFloor) {
@@ -3475,13 +3648,29 @@ function computeDownloadQueue() {
   for (const [, peerMap] of dataPeers) for (const [peerId, entry] of peerMap) {
     if (entry.rangeSeeds?.length) rangePeers.push({ peerId, rangeSeeds: entry.rangeSeeds });
   }
+  // A range that now has a magnet was served: its warm back-off (requestWarmRanges) starts over.
+  if (_warmMiss.size) for (const { peerId, rangeSeeds } of rangePeers) for (const s of rangeSeeds) if (s?.magnet) _warmMiss.delete(warmMissKey(peerId, s));
   const doneOrStaged = { has: (ih) => rangeDone.has(ih) || rangeStaged.has(ih) };
   const sel = selectRangeDownloads({ peers: rangePeers, rangeDone: doneOrStaged, pairAnalysis, inFlightTF,
     attempted: rangeAttempted, warmAsked: rangeWarmAsked, resumable: new Set(_resumable ? _resumable.keys() : []),
     tableCfg: getTableDlConfig, nowMs: now });
   rangeWarmWanted = sel.warm;
-  return candidates.concat(sel.candidates.filter((c) => !activeDownloads.has(c.dlKey) && !autoDlLane.has(c.dlKey)
-    && !ownIH.has(String(c.seed.infohash || magnetInfoHash(c.seed.magnet) || '').toLowerCase())));
+  const backedOff = (c) => !c.boosted && (noDataStreak.get(String(c.seed.infohash || magnetInfoHash(c.seed.magnet) || '').toLowerCase())?.until || 0) > now;
+  return candidates.filter((c) => !backedOff(c)).concat(sel.candidates.filter((c) => !activeDownloads.has(c.dlKey) && !autoDlLane.has(c.dlKey)
+    && !ownIH.has(String(c.seed.infohash || magnetInfoHash(c.seed.magnet) || '').toLowerCase()) && !backedOff(c)));
+}
+
+// One timed-out attempt: no new bytes grows the infohash's backoff, any progress clears it (see NO_DATA_BACKOFF_MAX_MS).
+function noteNoDataAttempt(infoHash, progressed, dlLabel) {
+  const ih = String(infoHash || '').toLowerCase();
+  if (!ih) return;
+  if (progressed) { noDataStreak.delete(ih); return; }
+  const n = (noDataStreak.get(ih)?.n || 0) + 1;
+  const waitMs = Math.min(TRANSIENT_RETRY_MS * 2 ** (n - 1), NO_DATA_BACKOFF_MAX_MS);
+  noDataStreak.set(ih, { n, until: Date.now() + waitMs });
+  if (n >= 3 && (n === 3 || waitMs === NO_DATA_BACKOFF_MAX_MS)) {
+    persistP2p('warn', `download ${dlLabel}: the peer advertises it but sent no data in ${n} attempts in a row; next try in ${Math.round(waitMs / 60000)} min so other seeds get the lane`);
+  }
 }
 
 let _autoDlDisabledLogged = false;
@@ -3762,7 +3951,8 @@ async function recordIngestHistory(row) {
 // Old-peer entries are still read by CONTENT (idsInfohash / rangeInfohash, see computeDownloadQueue), so for a peer id
 // that is no longer present: keep the newest analysis of each content, drop superseded copies, and drop entries with
 // no content hash after ANALYZE_KEEP_MS (only `${peerId}:…` lookups reach those, and that peer id never returns).
-const ANALYZE_KEEP_MS = 7 * 24 * 3600 * 1000;
+// Since #320 hashed entries of departed peers expire after ANALYZE_KEEP_MS too.
+const ANALYZE_KEEP_MS = 2 * 24 * 3600 * 1000;   // 7 d until #320; at 7 d the blob was still 552 entries, 13 MB (2 d: ~200)
 function compactAnalyzeResults() {
   const present = new Set(discPeers.keys());
   for (const m of dataPeers.values()) for (const id of m.keys()) present.add(id);
@@ -3778,7 +3968,10 @@ function compactAnalyzeResults() {
   for (const [dk, r] of [...analyzeResults]) {
     if (present.has(dk.slice(0, dk.indexOf(':')))) continue;
     const ih = r?.rangeInfohash || r?.idsInfohash;
-    if (ih ? newestByIh.get(ih) !== dk : (r?.analyzedAt || '') < cutoff) { analyzeResults.delete(dk); dropped++; }
+    // A departed peer's analysis expires after ANALYZE_KEEP_MS even when it has a content hash (#320): every re-seed
+    // mints a new hash, so "newest per hash" alone kept 771 entries (721 hashes) back to 10-31. Losing one only
+    // means a re-analysis if a peer ever offers that same content again.
+    if ((r?.analyzedAt || '') < cutoff || (ih && newestByIh.get(ih) !== dk)) { analyzeResults.delete(dk); dropped++; }
   }
   if (dropped) logMsg(`analyze results: dropped ${dropped} superseded/expired entries of departed peer ids (${analyzeResults.size} kept)`);
 }
@@ -4412,7 +4605,7 @@ async function maybeFetchUntrustedUpdate(peerId, s) {
   _pulledHeads.set(key, s.head);
   const remoteName = ('untrusted-' + String(peerLabel(peerId) || peerId)).replace(/[^A-Za-z0-9 ._-]/g, '-').slice(0, 48);
   try {
-    const bundle = await requestBundleFrom(peerId, s.slug);
+    const bundle = await requestBundleFrom(peerId, s.slug, undefined, { haveSlug: localSlug });
     if (bundle?.error) throw new Error(bundle.error);
     // A candidate is the peer's master too (#20/5 part 1), whatever an older engine advertised.
     const theirMaster = localSlug !== 'engine' && (bundle?.refs || []).find((x) => x?.ref === 'refs/heads/master')?.sha;
@@ -4464,6 +4657,14 @@ function isDeniedForPeer(peerId, slug) {
 function isPeerWideWhitelisted(peerId) {
   for (const row of _autoPull.rows) if (autoPullRowMatchesPeer(row, peerId) && row.slug === '*') return !!row.enabled;
   return isTrustGroupPeer(peerId);       // a shared-trust-secret holder is peer-wide trusted
+}
+
+// Is this peer the one a bootstrap (or the user) named explicitly as peer-wide (an enabled (peer, '*') auto-pull row)?
+// Unlike isPeerWideWhitelisted, holding a shared trust secret alone does not count: every fresh consumer in the trust
+// group holds it too.
+function isBootstrapProducer(peerId) {
+  for (const row of _autoPull.rows) if (autoPullRowMatchesPeer(row, peerId) && row.slug === '*') return !!row.enabled;
+  return false;
 }
 
 // Is the ONE-TIME bootstrap auto-enable window open? Set by applyBootstrapConfig on a fresh
@@ -4561,16 +4762,24 @@ async function maybeAutoPullMerge(peerId, catalog) {
         const mc = await _execWorker('scraper:missing-commits', { slug: localSlug });
         if (mc?.missing?.length) {
           persistP2p('warn', `app '${localSlug}' head ${String(s.head).slice(0, 8)} is missing ${mc.missing.length} commit(s) (e.g. ${mc.missing[0].slice(0, 8)}) — fetching ${peerLabel(peerId)}'s bundle to backfill`);
-          const bundle = await requestBundleFrom(peerId, s.slug);
+          const bundle = await requestBundleFrom(peerId, s.slug, undefined, { haveSlug: localSlug });
           const r = await _execWorker('scraper:merge', { slug: localSlug, bundle, peerId, peerLabel: peerLabel(peerId), auto: true, branch: 'refs/heads/master' });
           logMsg(`backfill '${localSlug}' from ${peerLabel(peerId)}: ${r?.status} (${r?.backfilled || 0} object(s) stored)`);
         }
       } catch (e) { logMsg(`closure check '${localSlug}' failed: ${e.message}`); }
       continue;
     }
+    // WE ARE AHEAD: the peer's head is already in our history (review #131). Nothing to fetch.
+    try {
+      if ((await _execWorker('scraper:head-contains', { slug: localSlug, sha: s.head }))?.contains) {
+        _pulledHeads.set(key, s.head);
+        logMsg(`auto-pull '${localSlug}' from ${peerLabel(peerId)}: its head ${String(s.head).slice(0, 8)} is already in ours — nothing to fetch`);
+        continue;
+      }
+    } catch {}
     _pulledHeads.set(key, s.head);
     try {
-      const bundle = await requestBundleFrom(peerId, s.slug);
+      const bundle = await requestBundleFrom(peerId, s.slug, undefined, { haveSlug: localSlug });
       // ONLY THE PEER'S MASTER IS MERGED (board #20/5 part 1). A peer on this engine advertises its master, but one on an
       // older engine still advertises (and its bundle's head is) whatever it has installed, e.g. app-dev auto-commits.
       // The bundle carries the peer's refs, so merge its refs/heads/master; a store without one is not pulled.
@@ -4594,9 +4803,18 @@ async function maybeAutoPullMerge(peerId, catalog) {
         // peer_id to the LIVE id (and refresh peer_label) so future exact-id matches work
         // and the row points at the current peer. Match the row by current id OR label.
         const dn = peerDisplayName(peerId) || peerLabel(peerId) || null;
+        // Two rows can match one peer: the label-keyed 'label:<name>' row (re-asserted every cycle by the dev tool
+        // p2p-trust-sync) and an id-keyed row of the same label. Rewriting BOTH to the live id broke UNIQUE(peer_id, slug),
+        // so the whole UPDATE failed and nothing was recorded (dev-a 11-24: 6 errors). Label-keyed rows keep their
+        // peer_id (the label IS their key) and only get the pull stamp; id-keyed rows move to the live id with OR IGNORE,
+        // so a row that would collide with one already on the live id is left as it is instead of failing the statement.
         await _queryWorker(
-          `UPDATE p2p_auto_pull SET last_pull=CURRENT_TIMESTAMP, last_head=$1, peer_id=$2, peer_label=COALESCE($3, peer_label)
-             WHERE (peer_id=$2 OR (peer_label IS NOT NULL AND peer_label=$3)) AND (slug=$4 OR slug='*')`,
+          `UPDATE p2p_auto_pull SET last_pull=CURRENT_TIMESTAMP, last_head=?, peer_label=COALESCE(?, peer_label)
+             WHERE peer_id LIKE 'label:%' AND peer_label IS NOT NULL AND peer_label=? AND (slug=? OR slug='*')`,
+          [s.head, dn, dn, s.slug]);   // ? in text order: the worker binds by order of appearance, so $1/$3/$4 would bind peerId into $3
+        await _queryWorker(
+          `UPDATE OR IGNORE p2p_auto_pull SET last_pull=CURRENT_TIMESTAMP, last_head=$1, peer_id=$2, peer_label=COALESCE($3, peer_label)
+             WHERE peer_id NOT LIKE 'label:%' AND (peer_id=$2 OR (peer_label IS NOT NULL AND peer_label=$3)) AND (slug=$4 OR slug='*')`,
           [s.head, peerId, dn, s.slug]);
         await loadAutoPullConfig();
         await refreshInstalledSlugs(); await syncDataRooms(); await refreshAndBroadcast(); broadcastState();
@@ -4612,7 +4830,12 @@ async function maybeAutoPullMerge(peerId, catalog) {
   // Close it only once every app of this producer that we may pull is installed AND enabled here: the
   // first catalog only REQUESTS new apps, and their bundles land seconds later. Closing on that first
   // catalog (as this did) left a fresh consumer with its producer's apps stored but never enabled.
-  if (isPeerWideWhitelisted(peerId) && (await bootstrapPending())) {
+  // ONLY THE BOOTSTRAP'S OWN PRODUCER closes it (#37/3, 2026-11-16): the bootstrap writes an explicit (producer, '*')
+  // auto-pull row; a trust-group peer without one is trusted but is not the producer. Before this, ANY peer-wide-trusted
+  // peer closed the window, and a peer advertising no in-scope app has nothing missing: on the #37/2 run a second fresh
+  // consumer (0 apps) closed both consumers' windows within a second of joining, so the producer's facebook landed
+  // disabled and was never auto-enabled.
+  if (isBootstrapProducer(peerId) && (await bootstrapPending())) {
     const want = scrapers.filter(s => s?.slug && !s.isEngine && s.slug !== 'engine' && shouldAutoPull(peerId, s.slug)).map(s => s.slug);
     let missing = want;
     if (want.length) {
@@ -4873,7 +5096,19 @@ async function reconcileLegacyDelta(table, tableSeeds) {
   return created;
 }
 
-async function autoReseedCheck() {
+// ONE SEED-PLANNING PASS AT A TIME (2026-11-20, dev-b #3249). autoReseedCheck (5-min timer) and autoCreateSeeds
+// (boot, and after EVERY ingest that inserted rows) both run the range planner over the same seed list. Overlapping,
+// each saw the same stale state and cut the same pair: dev-a's fb_marketplace_listings got duplicate ids+data pairs
+// 4-20 s apart at 04:59, 11:29, 15:00 and 16:00Z on 11-20, and one of each duplicate pair was retired mid-build.
+// Both entry points now queue on one chain, so a pass always starts from the previous pass's result.
+let _seedPlanChain = Promise.resolve();
+function serializeSeedPlan(fn) {
+  const run = _seedPlanChain.then(fn, fn);
+  _seedPlanChain = run.catch(() => {});
+  return run;
+}
+function autoReseedCheck() { return serializeSeedPlan(autoReseedCheckInner); }
+async function autoReseedCheckInner() {
   if (AUTO_RESEED_DISABLED) return;   // kill-switch: skip the per-seed COUNT that wedged the DB (#97)
   if (!autoReseedConfig.enabled || !initComplete || !seedActivationDone) return;
 
@@ -5020,7 +5255,8 @@ function stopAutoReseed() {
 
 // ---- Auto-seed: create "ids" seeds for all tables with data ----
 
-async function autoCreateSeeds() {
+function autoCreateSeeds() { return serializeSeedPlan(autoCreateSeedsInner); }
+async function autoCreateSeedsInner() {
   if (STABILIZE_MODE) {
     logMsg('STABILIZE_MODE: autoCreateSeeds disabled (no seed dumps) — diagnostic');
     return [];

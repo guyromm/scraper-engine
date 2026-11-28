@@ -42,7 +42,9 @@ escalate() { bash "$DIR/tools/notify-agent.sh" "$*" >/dev/null 2>&1 || true; say
 SQL_REMOTES="SELECT r.id, r.name, r.snapshot_table,
        COALESCE(ROUND((julianday('now')-julianday(s.last_pushed_at))*1440,1), -1) AS wm_age_min,
        COALESCE(s.last_pushed_ts,'') AS wm,
-       COALESCE(s.last_error,'-') AS err
+       -- ONE LINE, NO '|' (2026-11-21): a 521 from client-d's Cloudflare put a multi-line HTML body in last_error, and the
+       -- line-based parse below took its lines as remotes (two UI ERRORS: a syntax error from WHERE id=<html> and an empty table name).
+       replace(replace(replace(substr(COALESCE(s.last_error,'-'),1,200), char(10),' '), char(13),' '), '|','/') AS err
   FROM sync_remote r LEFT JOIN sync_remote_state s ON s.remote_id = r.id
  WHERE r.enabled = 1 ORDER BY r.id"
 
@@ -62,7 +64,7 @@ while true; do
 
   ANY=0
   while IFS='|' read -r id name tbl wm_age wm err; do
-    id=$(echo "$id" | tr -d ' '); [ -z "$id" ] && continue
+    id=$(echo "$id" | tr -d ' '); [[ "$id" =~ ^[0-9]+$ ]] || continue
     name=$(echo "$name" | sed 's/^ *//;s/ *$//')
     tbl=$(echo "$tbl" | tr -d ' ')
     wm=$(echo "$wm" | sed 's/^ *//;s/ *$//')

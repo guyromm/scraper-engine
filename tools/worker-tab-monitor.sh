@@ -129,6 +129,17 @@ while true; do
       whatsapp)  continue ;;
       *)         continue ;;   # app with no self-drive worker hash — nothing to check
     esac
+    # NO ENABLED EFFORT WORKER ⇒ NO yad2 TAB IS EXPECTED (2026-11-17). yad2 is an effort-table app: the launcher
+    # opens one #_w=<n> tab per enabled worker in yad2_collection_effort and none when all are disabled (dev-a
+    # since #214 moved yad2 to dev-b). Only an explicit 0 skips: an unreadable DB still checks the tab.
+    if [ "$app" = yad2 ]; then
+      NW=$(timeout 30 node "$DIR/tools/db.mjs" -tA "SELECT COUNT(DISTINCT worker) FROM yad2_collection_effort WHERE enabled = 1 AND worker > 0" 2>/dev/null | head -1)
+      if [ "$NW" = "0" ]; then
+        MISSING_STREAK[$app]=0; CHECKPOINT_STREAK[$app]=0
+        say "yad2: no enabled effort worker — no worker tab expected"
+        continue
+      fi
+    fi
     # AUTOCOLLECT OFF ⇒ NO TAB IS EXPECTED (2026-10-27). The extension opens a self-drive worker tab only
     # when <prefix>autocollect='1' (offscreen autoLaunchWorkerTabs), so with the flag at 0 a missing tab is
     # the configured state, not a fault — e.g. the #55 disk-emergency pause of IG/FB raw capture fired

@@ -182,6 +182,7 @@ export async function runSnapshot(db, log, opts = {}) {
       // PER-TABLE DURATION (2026-11-16, #269): tables_json carries `ms` per table, so a table's ingest time can be
       // measured on every run. slow_op_log only records ops >= 5 s, which cannot show whether a table got under 1 s.
       const tableStart = Date.now();
+      let scanStats = null;                                  // chunked scan (#269): windows + longest single INSERT
       // PER-TABLE ISOLATION: a single app's broken snapshotMap entry (e.g. a view/table missing
       // req_id — an app on a pre-req_id schema) must NOT abort the whole run. Before this guard, one
       // such error threw out of the loop → the outer catch ROLLBACK'd and SKIPPED the materialized +
@@ -386,6 +387,7 @@ export async function runSnapshot(db, log, opts = {}) {
               deadline: startedAt + BUDGET_MS,
               onWindow: (n) => { try { onProgress({ phase: 'snapshot', table, view, inserted: added + n, index: i, count: snapshotMap.length, totalInserted: totalInserted + added + n }); } catch {} } });
             chunked = cr.chunked; added += cr.added;
+            if (cr.chunked) scanStats = { windows: cr.windows, maxMs: cr.maxMs };
           }
           if (!chunked) for (let pass = 0; pass < 10000; pass++) {
             const t0 = Date.now();
@@ -540,7 +542,9 @@ export async function runSnapshot(db, log, opts = {}) {
         added = Number(insRes.affectedRows ?? 0);
       }
       totalInserted += added;
-      tableResults.push({ table, view, inserted: added, ms: Date.now() - tableStart });
+      // ms is the whole table's time; for a chunked scan the lock is released between windows, so the longest single
+      // hold is maxMs (what #269's under-1-s bar measures), recorded with the window count.
+      tableResults.push({ table, view, inserted: added, ms: Date.now() - tableStart, ...(scanStats || {}) });
       onProgress({ phase: 'snapshot', table, view, inserted: added, index: i, count: snapshotMap.length, totalInserted });
       // Invalidate the seed-histogram cache for this table when it actually grew, so
       // the dashboard recomputes once on next view instead of scanning every poll.

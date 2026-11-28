@@ -21,7 +21,7 @@ RB_DIR="${RB_DIR:-${R_BACKUP_DIR:-$HOME/Downloads/scraper-engine-r-backups}}"
 HB_DIR="${HB_DIR:-$DIR/.monitor-heartbeats}"
 INTERVAL="${INTERVAL:-600}"
 SNAP_MAX_H="${SNAP_MAX_H:-30}"         # a daily backup older than this = missed a day
-SNAP_RUN_MAX_H="${SNAP_RUN_MAX_H:-6}"    # a dump still running after this = hung (a normal run is ~1.5-2h)
+SNAP_STILL_MIN="${SNAP_STILL_MIN:-60}"   # a running dump whose output has not grown for this long = hung
 RB_MAX_MIN="${RB_MAX_MIN:-180}"        # newest r segment older than this = r backup stalled
 RB_MAX_LAG="${RB_MAX_LAG:-40000}"      # r ids captured but not yet backed up
 DISK_MIN_PCT="${DISK_MIN_PCT:-10}"     # free % floor
@@ -42,12 +42,20 @@ while true; do
   else
     read -r st sday stime ssize < "$BACKUP_DIR/STATUS" || true
     # STATUS stays "RUNNING" for the whole multi-hour dump; it is a FAILURE only once no daily-backup.sh is alive
-    # (a crashed run leaves RUNNING behind) or the run has gone on past $SNAP_RUN_MAX_H.
+    # (a crashed run leaves RUNNING behind) or its output has stopped growing for $SNAP_STILL_MIN minutes.
+    # PROGRESS, NOT AGE (2026-11-20): a daily incremental takes minutes but the weekly full dump grows with the
+    # tables (11-13: 4h51m; 11-20: >6h, one 8 GB file alone took 2.5h), so a wall-clock cap fired "HUNG" on a run
+    # that was writing every second. The newest mtime in the run's folder moves while the dump works and freezes when
+    # it is stuck: a table's files land there when it finishes, and while one dumps (into OPFS first, 2.5 h for the
+    # 8 GB one) backup-snapshots.mjs touches .progress each minute its staged bytes grew (2026-11-27).
     bk_alive=$(pgrep -f 'tools/daily-backup.sh' >/dev/null && echo 1 || echo 0)
     # Also when STATUS says FAIL: the daemon retries every 10 min, so a live run IS the retry under way.
     if [ "$st" != "OK" ] && [ "$bk_alive" = 1 ]; then
       rh=$(( ( $(date +%s) - $(date -d "$sday $stime" +%s 2>/dev/null || echo 0) ) / 3600 ))
-      [ "$rh" -ge "$SNAP_RUN_MAX_H" ] && P+=("snapshot backup HUNG: running ${rh}h since $sday $stime")
+      last=$(find "$BACKUP_DIR/$sday" -maxdepth 1 -printf '%T@\n' 2>/dev/null | sort -n | tail -1)   # folder + its files
+      last=${last%.*}; [ -n "$last" ] || last=$(date -d "$sday $stime" +%s 2>/dev/null || echo 0)   # no folder yet: run start
+      still=$(( ( $(date +%s) - last ) / 60 ))
+      [ "$still" -ge "$SNAP_STILL_MIN" ] && P+=("snapshot backup HUNG: no output for ${still}m (running ${rh}h since $sday $stime)")
     elif [ "$st" != "OK" ]; then P+=("snapshot backup LAST RUN FAILED ($(cat "$BACKUP_DIR/STATUS"))"); fi
     sage=$(( ( $(date +%s) - $(date -d "$sday $stime" +%s 2>/dev/null || echo 0) ) / 3600 ))
     [ "$sage" -gt "$SNAP_MAX_H" ] && P+=("snapshot backup STALE: last OK ${sage}h ago ($sday $stime) — the daily backup is not running")

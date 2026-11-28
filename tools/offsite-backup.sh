@@ -22,7 +22,8 @@
 #      scraper-web chat DB, which holds users, chat history and its JWT secret) → <remote>/pg/<db>/<db>-<UTC stamp>.sql.zst.age:
 #      pg_dump (plain SQL) | zstd | age to the SAME recipients as the secrets, because the dump contains secrets too.
 #      Written only when the dump's content changed since the last verified upload (infra-map v4, board #2609, #276).
-#      The scraper-web CODE is tracked in the engine repo (scraper-web/), so the engine bundle (2) carries it.
+#      Files kept out of a public engine repo (e.g. scraper-web/, CLAUDE.md) live in an optional private OVERLAY git dir,
+#      <repo>/.overlay.git (its work tree is the repo itself); step 2 bundles it as "overlay" like any other repo.
 #   4. ~/.backup-status: one line "ok <ISO UTC> <remote:path> <bytes>" (mode 644) after a run where 1-3b verified.
 #
 # Config (env > .dev-instance.json key > default):
@@ -82,13 +83,13 @@ while true; do
   touch "$HB"; fail=""
   # 2. git bundles, one per repo whose refs changed
   tmp=$(mktemp -d)
-  for repo in "$DIR" "$DIR"/apps/*/; do
-    repo="${repo%/}"; [ -d "$repo/.git" ] || continue
-    name=$( [ "$repo" = "$DIR" ] && echo engine || basename "$repo" )
-    refs=$(git -C "$repo" for-each-ref --format='%(objectname) %(refname)' | sha1sum | cut -c1-40)
+  for repo in "$DIR" "$DIR"/apps/*/ "$DIR/.overlay.git"; do
+    repo="${repo%/}"; gd="$repo/.git"; [ "$repo" = "$DIR/.overlay.git" ] && gd="$repo"; [ -d "$gd" ] || continue
+    name=$( [ "$repo" = "$DIR" ] && echo engine || { [ "$gd" = "$repo" ] && echo overlay; } || basename "$repo" )
+    refs=$(git --git-dir="$gd" for-each-ref --format='%(objectname) %(refname)' | sha1sum | cut -c1-40)
     [ "$refs" = "$(cat "$STATE/$name.refs" 2>/dev/null)" ] && continue
     b="$tmp/$name/$name-$(date -u +%Y%m%dT%H%M%SZ).bundle"; mkdir -p "$tmp/$name"
-    if ! git -C "$repo" bundle create "$b" --all >/dev/null 2>&1; then fail="$fail bundle $name failed;"; continue; fi
+    if ! git --git-dir="$gd" bundle create "$b" --all >/dev/null 2>&1; then fail="$fail bundle $name failed;"; continue; fi
     if hb_run rclone copy "$tmp/$name" "$DEST/git/$name" --bwlimit "$BWLIMIT" --retries 3 >/dev/null 2>&1 \
        && [ "$(md5_check "$tmp/$name" "$DEST/git/$name")" = ok ]; then
       echo "$refs" > "$STATE/$name.refs"; say "bundle $name ($(stat -c %s "$b") B) verified"

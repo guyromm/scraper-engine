@@ -38,7 +38,10 @@ export const RANGE_DEFAULTS = Object.freeze({
   // to maxTailStaleMs (4-12 h p95 dev-b->dev-a). A small open DELTA pair over [tailHi+1..maxRowid] is cut once that
   // many rows are past the newest cut and it is this old, so new rows reach peers within ~deltaIntervalMs + one pull.
   // Its cost is O(rows since the tail), never O(tail). The tail rule above still folds it in (the delta is retired).
-  deltaMinRows: 200,
+  // deltaMinRows is 1, not 200 (#20 done check, 11-27): measured dev-a->dev-b, a table growing by tens of rows an hour
+  // waited for 200 rows, so fb_group_posts / ig_about_profile / fb_profile_timeline_posts reached the peer after p95
+  // 6-8 h while the busy tables took 42-52 min. The interval alone bounds the churn: one small cut per table per 30 min.
+  deltaMinRows: 1,
   deltaIntervalMs: 30 * 60 * 1000,
   deltaMaxBusyDeferMs: 2 * 60 * 60 * 1000,   // a delta a peer is pulling is re-cut at most this late
 });

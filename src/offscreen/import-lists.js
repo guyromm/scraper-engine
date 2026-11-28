@@ -12,12 +12,15 @@
 //
 // Runs in the OFFSCREEN document (fetch + DB access), driven by the SW's 'import-lists' alarm.
 
-import { buildLoginBody } from './sync-push.js';
+import { buildLoginBody, ensureToken, init as initPush } from './sync-push.js';
 
 let queryWorker = null;
 let execWorker = null;
 
-export function init(_queryWorker, _execWorker) { queryWorker = _queryWorker; execWorker = _execWorker; }
+export function init(_queryWorker, _execWorker) {
+  queryWorker = _queryWorker; execWorker = _execWorker;
+  initPush(_queryWorker, _execWorker);   // ensureToken (auth_remote_id) runs on sync-push's DB handles
+}
 
 async function q(sql, params = []) {
   const r = await queryWorker(sql, params);
@@ -72,6 +75,22 @@ async function loginToken(remote) {
   return token;
 }
 
+// A BORROWED TOKEN (2026-11-16, #2883): auth_remote_id names a push remote of the SAME service whose token (static,
+// or from that remote's own login) authenticates this import, e.g. client-c's one collector token for both its
+// ingest and its matched-post list. The token is only ever sent to that remote's own origin.
+export function sameOrigin(a, b) {
+  try { return new URL(a).origin === new URL(b).origin; } catch { return false; }
+}
+async function borrowedToken(remote) {
+  const push = (await q(`SELECT * FROM sync_remote WHERE id = ?`, [remote.auth_remote_id]))[0];
+  if (!push) throw new Error(`auth_remote_id ${remote.auth_remote_id}: no such sync_remote`);
+  if (!sameOrigin(remote.get_url, push.post_url)) {
+    throw new Error(`auth_remote_id ${remote.auth_remote_id}: get_url is not on that remote's origin; its token is not sent elsewhere`);
+  }
+  const state = (await q(`SELECT jwt, jwt_email, jwt_exp FROM sync_remote_state WHERE remote_id = ?`, [push.id]))[0] || {};
+  return (await ensureToken(push, state)).token;
+}
+
 // The target must be a table of an installed app (by its table_prefix) and never a snapshot: snapshots are
 // capture-derived and P2P-synced, an import must not overwrite them.
 async function targetColumns(table) {
@@ -110,8 +129,11 @@ async function runOne(remote) {
   try {
     const cols = await targetColumns(remote.target_table);
     const headers = { Accept: 'application/json' };
-    if (remote.login_url) headers.Authorization = 'Bearer ' + await loginToken(remote);
-    const resp = await timedFetch(remote.get_url, { headers });
+    if (remote.auth_remote_id != null) headers.Authorization = 'Bearer ' + await borrowedToken(remote);
+    else if (remote.login_url) headers.Authorization = 'Bearer ' + await loginToken(remote);
+    const post = String(remote.method || 'GET').toUpperCase() === 'POST';
+    if (post) headers['Content-Type'] = 'application/json';
+    const resp = await timedFetch(remote.get_url, post ? { method: 'POST', headers, body: '{}' } : { headers });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${(await resp.text()).slice(0, 160)}`);
     let json;
     try { json = await resp.json(); } catch { throw new Error('response is not JSON'); }
@@ -151,7 +173,10 @@ export async function runImportLists({ force = false, id = null } = {}) {
         const st = JSON.parse((await q(`SELECT value FROM _meta WHERE key = ?`, ['import_remote_status:' + remote.id]))[0]?.value || 'null');
         // A failed poll is retried after 30 min, not after the full interval.
         const every = (st && !st.ok ? 30 : Math.max(5, Number(remote.every_minutes) || 360)) * 60000;
-        if (st?.at && Date.now() - Date.parse(st.at) < every) continue;
+        // 2 min slack: st.at is stamped when the fetch ENDS, a few hundred ms after the 30-min alarm fired, so the
+        // next alarm finds 29:59 elapsed and skipped. A 30-min remote ran hourly and a failed one retried after 60 min
+        // (11-17: 14:33:28 failure, 15:03:27 alarm skipped).
+        if (st?.at && Date.now() - Date.parse(st.at) < every - 120000) continue;
       } catch {}
     }
     results.push(await runOne(remote));

@@ -207,7 +207,7 @@ WORKERS[rbackup-offload]="bash -c 'bash \"$DIR/tools/rbackup-offload.sh\"'"
 WORKERS[offsite-backup]="bash -c 'bash \"$DIR/tools/offsite-backup.sh\"'"
 # Rolling retirement of LIVE r older than 14 days, only ids already in verified r backups (the maintainer, 2026-10-26). Backups untouched.
 WORKERS[r-retire]="bash -c 'bash \"$DIR/tools/r-retire.sh\"'"
-WORKERS[heap-watch]="bash -c 'CfT_PORT=$CfT_PORT bash \"$DIR/tools/heap-watch.sh\"'"
+WORKERS[heap-watch]="bash -c 'CfT_PORT=$CfT_PORT INTERVAL=30 bash \"$DIR/tools/heap-watch.sh\"'"
 # Peer app heads not absorbed (divergence/conflict/auto-pull off) → agent merges (2026-10-08).
 WORKERS[app-sync-monitor]="bash -c 'CfT_PORT=$CfT_PORT bash \"$DIR/tools/app-sync-monitor.sh\"'"
 # P2P self-heal (dev instance): trusted peer absent ≥20min → TURN probe/coturn restart, tracker
@@ -622,6 +622,10 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     case "${1:-}" in
       up)   up ;;                              # non-destructive bringup, no attach (reboot crontab)
       list) ts has-session 2>/dev/null; start_all --list ;;   # dry run: what `up` would start
-      *)    destroy; create && attach ;;       # the original interactive (re)create
+      *)    # the original interactive (re)create. It kills the whole session first, so it runs only from a
+            # terminal: a script, cron job or `bash -c` that executes this file by mistake gets an error, not a
+            # wiped session (board #4720: two sessions elsewhere were destroyed that way on 11-25/26).
+            if [ -t 0 ]; then destroy; create && attach
+            else echo "tmux.sh: refusing to destroy+recreate the session without a terminal (use 'up', or source it and 'start <worker>')" >&2; exit 1; fi ;;
     esac
 fi

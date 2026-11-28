@@ -9,6 +9,7 @@
 import { dbExec, getCaptureConfigs } from './index.js';
 import { extractOpName } from '../shared/op-name.js';
 import { appForUrlWith, compileAppMatchers } from '../shared/app-attribution.js';
+import { extractJsonScriptBlocks, normalizeMarkers } from '../shared/html-json-blocks.js';
 
 if (typeof browser !== 'undefined' && browser.webRequest?.filterResponseData) {
 
@@ -175,7 +176,13 @@ browser.webRequest.onBeforeRequest.addListener(
           try {
             for (const c of getCaptureConfigs()) {
               for (const rr of (c.rawHtml || [])) {
-                if (rr?.urlPattern && new RegExp(rr.urlPattern).test(meta?.url || '')) { body = raw; break; }
+                if (!(rr?.urlPattern && new RegExp(rr.urlPattern).test(meta?.url || ''))) continue;
+                const mk = normalizeMarkers(rr.jsonScriptMarkers);
+                if (!mk) { body = raw; break; }
+                // jsonScriptMarkers: keep only the matching JSON script blocks (parity with capture-chrome.js).
+                const ex = extractJsonScriptBlocks(raw, mk);
+                body = ex.blocks.length ? ex.blocks : false; // false = matched, nothing to store
+                break;
               }
               if (body != null) break;
             }

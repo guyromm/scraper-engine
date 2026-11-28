@@ -200,7 +200,11 @@ async function* streamTableAsZstdJsonl(queryFn, table, timeRange, onProgress, op
   // "worker response lost" on the dashboard). Size each batch by the BYTES the previous one produced
   // (target SEED_BATCH_BYTES) and pause briefly between batches so capture interleaves. Nothing is
   // skipped — a big table just takes longer to seed.
-  let batchSize = opts.flavor === 'ids' ? DUMP_BATCH : 500;
+  // THE FIRST DATA BATCH STARTS SMALL TOO (2026-11-20). It was a fixed 500 rows before any size was known, and fb_rgq rows
+  // carry a whole group-feed response (~600-800 KB): its 500-row first batch was ~400 MB of rows, cloned out of the worker
+  // and JSON-encoded here. dev-b's offscreen hit V8 OOM at 20:36:52Z cutting an 842-row fb_rgq delta while a 38 MB fb_rgq
+  // download was being ingested (capture down ~6 min). 50 rows is the floor the byte sizing already uses; it grows from there.
+  let batchSize = opts.flavor === 'ids' ? DUMP_BATCH : 50;
   // STREAM PROFILE (2026-10-21, board #36/#499): where seed building spends its time, so on-demand serving can be
   // sized from measured numbers. Reported once at the end through opts.onStats (never throws).
   const st = { rows: 0, rawBytes: 0, zBytes: 0, batches: 0, queryMs: 0, encodeMs: 0, compressMs: 0, pauseMs: 0, t0: Date.now() };

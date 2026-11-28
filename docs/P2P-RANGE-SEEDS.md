@@ -69,7 +69,8 @@ dev-a) cost a full on-disk copy plus a full rebuild every ~5% growth.
 ## Delta segment (board #20 option B, 2026-11-12)
 Between tail re-cuts the rows past the tail were in no seed for up to `maxTailStaleMs` (6 h); measured dev-b->dev-a
 p95 4-12 h. A whole-tail re-cut every 30 min would cost ~17% of the DB connection and ~19 GB/day per peer, so instead:
-- **Planner:** with a tail pair in place, once >= `deltaMinRows` (200) rows are past the newest cut (tail or delta) and
+- **Planner:** with a tail pair in place, once >= `deltaMinRows` (1; it was 200 until the 11-27 #20 measurement showed
+  slow tables waiting 6-8 h for 200 rows) rows are past the newest cut (tail or delta) and
   that cut is >= `deltaIntervalMs` (30 min) old, cut an open DELTA pair over `[tailHi+1..MAX(rowid)]` (ids + data,
   same lo/hi), retiring the previous delta. Cost O(rows since the tail). A delta a peer is pulling is re-cut at most
   `deltaMaxBusyDeferMs` (2 h) late. The tail rules (R1/R1b/R2) are unchanged and retire the delta when they fire

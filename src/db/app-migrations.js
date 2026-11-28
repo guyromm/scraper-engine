@@ -282,9 +282,13 @@ export async function runAppMigrations(db, opts) {
         res.healed.push(`${t}.${c}`);
       } catch (e) { res.errors.push(`drift: could not add ${t}.${c}: ${e.message}`); }
     }
+    // A FRESH install's tables were just created from this very schema, and createTables runs the TABLE phase only:
+    // its declared indexes are not drift, they are simply not built yet (the caller's INDEX phase comes next). Build
+    // them here as before, but don't report them as drift: every fresh install logged a false 'SCHEMA DRIFT
+    // reconciled' warning listing all of its indexes (seen on the #185 fresh-install test, engine and yad2).
     for (const i of d.addIndexes) {
       const ix = latest.spec.indexes[i];
-      try { await execUnarmed(db, xf(ix.ddl).replace(/CREATE\s+(UNIQUE\s+)?INDEX\s+/i, (m0) => m0 + 'IF NOT EXISTS ')); res.healed.push(`index ${i}`); }
+      try { await execUnarmed(db, xf(ix.ddl).replace(/CREATE\s+(UNIQUE\s+)?INDEX\s+/i, (m0) => m0 + 'IF NOT EXISTS ')); if (res.mode !== 'fresh') res.healed.push(`index ${i}`); }
       catch (e) { res.errors.push(`drift: could not create index ${i}: ${e.message}`); }
     }
     // DUPLICATE-INDEX cleanup: an index on this app's tables that the schema does not declare but whose

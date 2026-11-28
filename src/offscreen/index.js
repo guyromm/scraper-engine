@@ -371,6 +371,22 @@ function connectPort() {
       return;
     }
 
+    // Pull queues (2026-11-28, #195/1) → offscreen (needs fetch()). queue:run pulls every due queue_remote into
+    // queue_item and reports finished items' outcomes. See queue-remote.js.
+    if (msg.type.startsWith('queue:')) {
+      const { _portMsgId } = msg;
+      try {
+        const mod = await import('./queue-remote.js');
+        mod.init(queryWorker, execWorker);
+        const result = msg.type === 'queue:run' ? await mod.runQueueRemotes({ force: !!msg.force, id: msg.id ?? null })
+                                                : { error: `unknown queue command: ${msg.type}` };
+        try { port.postMessage({ _portMsgId, ...result }); } catch {}
+      } catch (err) {
+        try { port.postMessage({ _portMsgId, error: err.message }); } catch {}
+      }
+      return;
+    }
+
     // Sync-push commands → handled in the offscreen (needs fetch()). sync:push-run runs one push
     // cycle over all enabled remotes; sync:test dry-validates one remote's login + pending count.
     // (CRUD on sync_remote itself flows through the normal db:query/db:exec path from the dashboard.)
@@ -795,6 +811,27 @@ async function runScheduledRBackup() {
 // ensure-worker-tabs, which fires at SW start too) both call this; overlapping runs each opened a full
 // worker set, so every worker ran as two tabs. A concurrent caller now joins the run in flight.
 let _autoLaunchInFlight = null;
+
+// EVERY SW ROUND-TRIP HERE IS TIMEBOXED (2026-11-17). chrome.runtime.sendMessage has no timeout: a handler
+// that never calls sendResponse leaves the await pending for good. With the one-launch-at-a-time join above,
+// that single hung run then swallowed EVERY later relaunch: on dev-a 'scraper:relaunch-workers' timed out
+// on all 528 ensure-worker-tabs alarms from ~14:33Z to 21:44Z, a duplicated IG worker was never reaped and,
+// when the FB worker tab died at 21:35Z, nothing reopened it (fixed only by a Chrome restart). The console
+// buffer had already rotated past 14:33Z, so which call hung is unknown: a timeout now NAMES the stage in
+// app_log (event worker_tabs.launch_stage_timeout) and the run ends, so the next alarm starts a fresh one.
+async function swRoundTrip(stage, msg, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${stage}: no answer from the service worker in ${ms / 1000}s`)), ms); });
+  try { return await Promise.race([chrome.runtime.sendMessage(msg), timeout]); }
+  catch (e) {
+    if (String(e?.message || '').includes('no answer from the service worker')) {
+      console.error(`[offscreen] auto-launch: ${e.message}`);
+      try { await execWorker('log:write', { lines: [{ scope: 'engine', source: 'worker-tabs', level: 'error', event: 'worker_tabs.launch_stage_timeout', msg: e.message, fields: { stage } }] }); } catch {}
+    }
+    throw e;
+  } finally { clearTimeout(timer); }
+}
+
 function autoLaunchWorkerTabs() {
   if (!_autoLaunchInFlight) _autoLaunchInFlight = autoLaunchWorkerTabsOnce().finally(() => { _autoLaunchInFlight = null; });
   return _autoLaunchInFlight;
@@ -804,7 +841,7 @@ async function autoLaunchWorkerTabsOnce() {
   // Check global enabled flag — default to enabled, only skip if explicitly false.
   // Offscreen docs have no chrome.storage access, so ask the service worker.
   try {
-    const d = await chrome.runtime.sendMessage({ type: 'get-enabled' });
+    const d = await swRoundTrip('get-enabled', { type: 'get-enabled' }, 5000);
     if (d?.enabled === false) {
       console.log('[offscreen] collection explicitly disabled, skipping auto-launch');
       return;
@@ -828,7 +865,7 @@ async function autoLaunchWorkerTabsOnce() {
       // Check per-machine worker filter (set via chrome.storage.local)
       let allowedWorkers = null;
       try {
-        const stored = await chrome.runtime.sendMessage({ type: 'get-storage', keys: ['allowed_workers'] });
+        const stored = await swRoundTrip('get-storage allowed_workers', { type: 'get-storage', keys: ['allowed_workers'] }, 5000);
         if (stored?.allowed_workers?.length) {
           allowedWorkers = new Set(stored.allowed_workers.map(Number));
           console.log(`[offscreen] allowed_workers filter: [${[...allowedWorkers].join(',')}]`);
@@ -839,13 +876,13 @@ async function autoLaunchWorkerTabsOnce() {
       // its effort table + base URL. The engine hardcodes no yad2_collection_effort /
       // yad2.co.il. Aggregate worker efforts across all enabled apps.
       let cfg;
-      try { cfg = await chrome.runtime.sendMessage({ type: 'scraper:collection-config' }); } catch { cfg = null; }
+      try { cfg = await swRoundTrip('scraper:collection-config', { type: 'scraper:collection-config' }, 10000); } catch { cfg = null; }
       let apps = cfg?.apps || [];
       // BREAK-GLASS app_block (see background/index.js): never OPEN a tab for a blocked app. The
       // registration-side filter alone is not enough — without this the engine still navigates to a
       // browser-killing page (WhatsApp) and dies before the extension can be reached to disable it.
       try {
-        const b = await chrome.runtime.sendMessage({ type: 'get-storage', keys: ['app_block'] });
+        const b = await swRoundTrip('get-storage app_block', { type: 'get-storage', keys: ['app_block'] }, 5000);
         const blocked = b?.app_block;
         if (Array.isArray(blocked) && blocked.length) {
           const before = apps.length;
@@ -916,7 +953,7 @@ async function autoLaunchWorkerTabsOnce() {
       if (workers.length === 0) { console.log('[offscreen] no worker tabs to launch (no efforts / autocollection off)'); return; }
 
       // Ask the service worker to launch/reuse tabs (it has chrome.tabs access)
-      const result2 = await chrome.runtime.sendMessage({ type: 'launch-worker-tabs', workers });
+      const result2 = await swRoundTrip('launch-worker-tabs', { type: 'launch-worker-tabs', workers }, 20000);
       console.log(`[offscreen] auto-launch: ${result2?.launched || 0} new, ${result2?.reused || 0} reused`);
       return;
     } catch (err) {

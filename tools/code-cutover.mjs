@@ -141,7 +141,7 @@ check(graftTable, 'p2p_code_graft exists (review #301 live, migration 15 ran)');
 check(!busy.length, `workers that act on the tree are stopped (running: ${busy.join(', ') || 'none'})`);
 check(!tryGit(repo, ['rev-parse', '--verify', '-q', `refs/heads/private/${branch}-final`]), `private/${branch}-final does not exist yet`);
 check(!git(repo, ['for-each-ref', '--format=%(refname)', 'refs/replace/']), 'no git replace refs in the repo');
-check(!modified.length || terms, 'uncommitted files can be scrubbed (export terms file present)');
+check(!modified.filter((f) => !(slug === 'engine' && f.startsWith('dist/'))).length || terms, 'uncommitted files can be scrubbed (export terms file present)');
 // The exporting instance can prove the public tree IS its tip's export: re-run the export in memory, compare blob by blob.
 if (terms) {
   const prevEnv = process.env.PUBLIC_EXPORT_TERMS; process.env.PUBLIC_EXPORT_TERMS = termsFile;

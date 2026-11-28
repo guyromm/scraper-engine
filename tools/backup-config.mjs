@@ -46,7 +46,10 @@ const CONFIG_TABLE_PATTERNS = ['%_collection_target', '%_collection_effort', '%_
 // import_remote (2026-10-29): the polled lists (client-a follow candidates, #47 topic-a posts) were not
 // here, so the 10-28 wipe stopped the follow job (no candidates for ~23 h) and the topic-a liker priority.
 // Its login password lands in this local backup the same way sync_remote's does (dev .backups, never a repo).
-const ALWAYS = ['scraper', 'sync_remote', 'import_remote', 'p2p_auto_pull', 'p2p_peer_names'];   // registry + export/import config + P2P trust/labels
+// p2p_code_graft (2026-11-27, #276/#185): the cutover's public root -> old private tip rows. They are also the publish guard
+// (scraper-git.js publicExportSet: while any row exists, only a history starting at a listed root is served publicly), so a
+// DB restored without them would serve a private history in the public code room. Instance-local, a few rows, not secret.
+const ALWAYS = ['scraper', 'sync_remote', 'import_remote', 'p2p_auto_pull', 'p2p_peer_names', 'p2p_code_graft'];   // registry + export/import config + P2P trust/labels + code grafts
 const configTables = new Set(ALWAYS);
 for (const pat of CONFIG_TABLE_PATTERNS) {
   for (const row of q(`SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '${pat}'`)) {

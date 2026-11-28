@@ -30,7 +30,7 @@ import { openSqliteDb, exportDb, importDb, DB_PATH, reduceUnusedCapacity, releas
 import { SCHEMA_VERSION, runMigrations, engineMigrationStatus, engineMigrationConsent, engineMigrateDown } from '../db/migrations.js';
 import { appMigrationStatusFor, appMigrationConsent, appMigrateDownFor } from '../db/scraper-git.js';
 import { updateCandidate, listUpdateCandidates, keepCandidate, purgeCandidate, isIgnoredUpdate } from '../db/update-candidates.js';
-import { checkoutScraper, checkoutScraperWithGit, instantiateScraper, exportBundle, importBundle, repoSummary, objectIndex, exportBundlePlan, exportObjects, importObjectsPart, exportGraph, analyzeGenealogy, cloneScraper, mergeScraper, finalizeMerge, fetchPeerAsBranch, recordCodeEvent, missingCommits } from '../db/scraper-git.js';
+import { checkoutScraper, checkoutScraperWithGit, instantiateScraper, exportBundle, importBundle, repoSummary, objectIndex, exportBundlePlan, exportObjects, importObjectsPart, exportGraph, analyzeGenealogy, cloneScraper, mergeScraper, finalizeMerge, fetchPeerAsBranch, recordCodeEvent, missingCommits, headContains } from '../db/scraper-git.js';
 import { enabledScraperRuntimes } from './scraper-runtime.js';
 import { initConfigIo, listConfigEntities, exportConfig, analyzeImport, applyImport } from './config-io.js';
 import { gatherLlmTools, runLlmTool } from './llm-tools.js';
@@ -1273,6 +1273,12 @@ self.onmessage = async (e) => {
         log('scraper', `cloned → '${r.slug}' (${r.mode}, scraperId=${r.scraperId}) @${String(r.head).slice(0,8)}: ${r.objImported} objects`);
         await recordCodeEvent(db, { peerId: payload.sourceRef, slug: r.slug, scraperId: r.scraperId, action: r.mode === 'fork' ? 'fork' : 'clone', toHead: r.head, objects: r.objImported, result: 'ok' });
         result = r;
+        break;
+      }
+
+      case 'scraper:head-contains': {
+        // Is payload.sha the installed head or an ancestor of it (see headContains)? Read-only.
+        result = await headContains(db, payload.slug, payload.sha);
         break;
       }
 

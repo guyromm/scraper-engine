@@ -117,12 +117,18 @@ function dedupSrcSql(table, keyCols, observedAt, seenOrder, whereClause) {
 // Caller pushes each row's N key values (in keyCols order) contiguously into params.
 // Generalizes tupleValues() (which is fixed at 2 cols) to any key arity; a 1-col key
 // yields (k1) IN (VALUES ($1),($2),…), still a valid membership test.
+//
+// ANONYMOUS `?` PLACEHOLDERS, NEVER `$N`, IN THESE BIG LISTS (#37/6). SQLite resolves every `$name` by a linear search
+// over the names already seen in the statement, so preparing N of them is O(N^2): a 299-row x 107-column ingest chunk
+// (31,993 params) took 2,332 ms to PREPARE with `$1..$31993` and 7 ms with `?` (bind+step ~160 ms either way). On a
+// fresh consumer that prepare was 59% of the SQLite worker's CPU during the fb_comments ingest. The worker binds an
+// array positionally, so `?` binds exactly as the in-order `$N` did. Every caller's statement takes all its params
+// from this list, numbered from 1 (startIdx is kept for the signature).
 function keyTupleValues(rowCount, nCols, startIdx) {
   const rows = [];
-  let p = startIdx;
   for (let i = 0; i < rowCount; i++) {
     const ph = [];
-    for (let c = 0; c < nCols; c++) ph.push(`$${p++}`);
+    for (let c = 0; c < nCols; c++) ph.push('?');
     rows.push(`(${ph.join(',')})`);
   }
   return 'VALUES ' + rows.join(',');
@@ -572,7 +578,11 @@ export async function snapshotDump(db, tables, timeRange, log, onProgress, yield
     let lastSeenAt = null;
     let lastRid = fromRowid;   // incremental cursor
 
-    let batchSize = 1000;                // adapted by BYTES after each batch (see PACED DUMP above)
+    // First batch is small (row size is unknown until we read some), then sized by BYTES after each batch
+    // (see PACED DUMP above). The floor is 1 row, not 200: fb_rgq_snapshot rows average ~650KB of raw
+    // response JSON, so the old 1000-row first batch read ~650MB and the 200-row floor ~130MB per hold, and
+    // the weekly full backup held the DB 10-13 min with every query queued behind it (2026-11-19, 11-26).
+    let batchSize = 20;
     while (exactCount ? processedRows < totalRows : true) {
       const params = [...whereParams];
       let batchSql;
@@ -658,9 +668,9 @@ export async function snapshotDump(db, tables, timeRange, log, onProgress, yield
       lastSeenAt = lastRow[observedAt];
       processedRows += result.rows.length;
       const gotFull = result.rows.length >= batchSize;
-      // Size the next batch to ~4MB of row JSON (bounded 200..5000 rows).
+      // Size the next batch to ~4MB of row JSON (bounded 1..5000 rows).
       const avgBytes = Math.max(1, (dataRawBytesBatch || 0) / result.rows.length);
-      batchSize = Math.max(200, Math.min(DUMP_BATCH, Math.floor(DUMP_BATCH_BYTES / avgBytes)));
+      batchSize = Math.max(1, Math.min(DUMP_BATCH, Math.floor(DUMP_BATCH_BYTES / avgBytes)));
 
       onProgress({ op: 'dump', table, rows: processedRows, totalRows, phase: 'query' });
       await yield_(DUMP_PAUSE_MS);  // release the DB mutex between batches and stay off it briefly so queued capture writes run
@@ -1563,7 +1573,7 @@ export async function snapshotIngest(db, filenames, opts, log, onProgress, prove
             // JSON text — otherwise every chunk fails with "Unsupported bind()
             // argument type: object" and 0 rows import.
             params.push(toBindable(row[col]));
-            rowPlaceholders.push('$' + params.length);
+            rowPlaceholders.push('?');   // `?`, not `$N`: see keyTupleValues (O(N^2) prepare, #37/6)
           }
           valueRows.push(`(${rowPlaceholders.join(',')})`);
         }
@@ -1643,6 +1653,9 @@ export function ingestBatchBegin(sessionId, opts, provenance) {
     total: 0, totalParsed: 0, skippedIdOnly: 0,
     inserted: 0, skipped: 0, skippedOlder: 0, skippedSame: 0, alreadyExist: 0, skippedNullKey: 0,
     failed: 0, errors: [], tableStats: {}, touched: new Set(), nullKeyLogged: new Set(),
+    // INGEST TIMING (board #37/6, 2026-11-21): where a slow ingest spends its time, in ms, summed over the session.
+    // Returned by ingestBatchEnd and logged by the caller. Logging only; nothing here changes what is ingested.
+    timing: { group: 0, fit: 0, lookup: 0, insert: 0, bind: 0, rederive: 0, lockWait: 0, chunks: 0, slowestChunkMs: 0, slowestChunkRows: 0 },
   });
 }
 
@@ -1652,6 +1665,8 @@ export async function ingestBatch(db, sessionId, rows, log, onProgress, yieldLoc
   const yield_ = typeof yieldLock === 'function' ? yieldLock : (() => new Promise(r => setTimeout(r, 0)));
   const { includeOlder = false, includeSame = false } = acc.opts;
   const provenance = acc.provenance;
+  const tm = acc.timing;
+  let _t = Date.now();
 
   // Group this batch by target table, stamping provenance per row (SAME rules as the
   // OPFS ingest path — preserve embedded provenance, else attribute to the sender/manual).
@@ -1674,9 +1689,12 @@ export async function ingestBatch(db, sessionId, rows, log, onProgress, yieldLoc
     (rowsByTable[target] ||= []).push(row);
     acc.total++;
   }
+  tm.group += Date.now() - _t;
 
   for (let [tableName, allRows] of Object.entries(rowsByTable)) {
+    _t = Date.now();
     await fitRowsToTable(db, tableName, allRows, log);
+    tm.fit += Date.now() - _t;
     const { conflict } = SNAPSHOT_TABLES[tableName];
     // Declared identity (manifest conflict); yad2 keyCols=['token']/observedAt='seen_at'.
     const { keyCols, observedAt } = tableKeyMeta(tableName);
@@ -1702,8 +1720,10 @@ export async function ingestBatch(db, sessionId, rows, log, onProgress, yieldLoc
       const chunkRows = allRows.slice(i, i + batch);
       let rowsC = chunkRows;
       const rederive = [];
+      const tChunk = Date.now();
       try {
         const columns = Object.keys(chunkRows[0]);
+        _t = Date.now();
         if (!includeOlder || !includeSame) {
           const uniqKeys = new Map();
           for (const r of rowsC) { const k = rowKey(r); if (!uniqKeys.has(k)) uniqKeys.set(k, keyCols.map(c => r[c])); }
@@ -1740,21 +1760,26 @@ export async function ingestBatch(db, sessionId, rows, log, onProgress, yieldLoc
           }
           rowsC = filtered;
         }
+        tm.lookup += Date.now() - _t;
+        _t = Date.now();
         if (rowsC.length > 0) {
           const columns2 = Object.keys(rowsC[0]);
           const params = []; const valueRows = [];
           for (const row of rowsC) {
             const ph = [];
-            for (const col of columns2) { params.push(toBindable(row[col])); ph.push('$' + params.length); }
+            for (const col of columns2) { params.push(toBindable(row[col])); ph.push('?'); }   // `?`, not `$N`: see keyTupleValues (#37/6)
             valueRows.push(`(${ph.join(',')})`);
           }
           const sql = `INSERT INTO "${tableName}" (${columns2.map(c => `"${c}"`).join(',')}) VALUES ${valueRows.join(',')} ON CONFLICT ${conflict} DO NOTHING`;
+          tm.bind += Date.now() - _t;   // building params (toBindable stringifies object columns) + the SQL text; the rest of insert is SQLite
           const result = await db.query(sql, params);
           const inserted = result.affectedRows ?? 0;
           acc.inserted += inserted; ts.inserted += inserted;
           const cs = rowsC.length - inserted;
           acc.skipped += cs; acc.alreadyExist += cs; ts.alreadyExist += cs;
         }
+        tm.insert += Date.now() - _t;
+        _t = Date.now();
         // ANCESTRY UPSERT (board #39 part 4): replace the derived columns of rows we already hold when the peer's
         // copy was produced by a DESCENDANT of the commit that produced ours (rederive-upsert.js). Same/older/forked/
         // unknown commits leave our row as it is.
@@ -1767,6 +1792,7 @@ export async function ingestBatch(db, sessionId, rows, log, onProgress, yieldLoc
             acc.skippedSame += r.kept; ts.skippedSame += r.kept; acc.skipped += r.kept;
           } else { acc.skippedSame += rederive.length; ts.skippedSame += rederive.length; acc.skipped += rederive.length; }
         }
+        tm.rederive += Date.now() - _t;
       } catch (err) {
         acc.failed += chunkRows.length; ts.failed += chunkRows.length;
         const reason = err?.message || String(err);
@@ -1775,7 +1801,12 @@ export async function ingestBatch(db, sessionId, rows, log, onProgress, yieldLoc
         else if (acc.errors.length < 20) acc.errors.push({ table: tableName, rows: chunkRows.length, chunks: 1, error: reason });
         log('snap-ingest', `stream chunk ${tableName} (${chunkRows.length} rows) FAILED: ${reason}`, 'error');
       }
+      const chunkMs = Date.now() - tChunk;
+      tm.chunks++;
+      if (chunkMs > tm.slowestChunkMs) { tm.slowestChunkMs = chunkMs; tm.slowestChunkRows = chunkRows.length; }
+      _t = Date.now();
       await yield_();
+      tm.lockWait += Date.now() - _t;   // time spent re-queued behind other DB work (capture, probes)
     }
     acc.touched.add(tableName);
   }
@@ -1796,7 +1827,11 @@ export async function ingestBatchEnd(db, sessionId) {
     total: acc.total, totalParsed: acc.totalParsed, skippedIdOnly: acc.skippedIdOnly,
     inserted: acc.inserted, skipped: acc.skipped, skippedOlder: acc.skippedOlder,
     skippedSame: acc.skippedSame, alreadyExist: acc.alreadyExist, skippedNullKey: acc.skippedNullKey, failed: acc.failed,
-    errors: acc.errors, tableStats: acc.tableStats,
+    // Rows we held whose peer copy came from a DESCENDANT commit and replaced our derived columns (the ancestry upsert).
+    // They are neither inserted nor skipped, so without this the counts do not add up to the file (#20/4/2: 171k
+    // of a 220k-row range were in none of the reported counters).
+    rederived: acc.rederived || 0,
+    errors: acc.errors, tableStats: acc.tableStats, timing: acc.timing,
   };
 }
 

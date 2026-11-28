@@ -7,6 +7,9 @@
 set -uo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$DIR"
 INTERVAL="${INTERVAL:-600}"; HEAP_ALERT_MB="${HEAP_ALERT_MB:-1000}"
+# #320: the OOMs are sudden (no trend in 30 s samples), so a spike past HEAP_SPIKE_MB starts a 60 s sampling heap profile
+# in the background (tools/heap-spike-profile.mjs -> .heap-watch/spike-*.txt), at most once per HEAP_SPIKE_COOLDOWN s.
+HEAP_SPIKE_MB="${HEAP_SPIKE_MB:-450}"; HEAP_SPIKE_COOLDOWN="${HEAP_SPIKE_COOLDOWN:-1800}"; last_spike=0
 HB="$DIR/.monitor-heartbeats/heap-watch"; LOG="$DIR/.heap-watch/heap.log"
 mkdir -p "$(dirname "$HB")" "$(dirname "$LOG")"
 say() { echo "[heap-watch $(date -u +%T)] $*"; }
@@ -18,6 +21,10 @@ while true; do
   echo "$out" >> "$LOG"
   mb=$(echo "$out" | awk '$2=="offscreen-main"{print $3}')
   say "offscreen-main=${mb:-?} MB | $(echo "$out" | awk '$2!="offscreen-main"{printf "%s=%s ", $2, $3}')"
+  if [[ "${mb:-0}" =~ ^[0-9]+$ ]] && [ "$mb" -ge "$HEAP_SPIKE_MB" ] && [ $(( $(date +%s) - last_spike )) -ge "$HEAP_SPIKE_COOLDOWN" ]; then
+    last_spike=$(date +%s); say "offscreen-main ${mb} MB >= ${HEAP_SPIKE_MB}: starting a spike heap profile"
+    ( CDP_PORT="${CfT_PORT:-9223}" timeout 180 node "$DIR/tools/heap-spike-profile.mjs" 2>&1 | sed 's/^/[heap-spike] /' ) &
+  fi
   if [[ "${mb:-0}" =~ ^[0-9]+$ ]] && [ "$mb" -ge "$HEAP_ALERT_MB" ]; then
     if [ "$alerted" = 0 ]; then bash "$DIR/tools/notify-agent.sh" "HEAP WATCH: offscreen main heap ${mb} MB (>= ${HEAP_ALERT_MB}) — growing toward OOM; profile it now (see .heap-watch/heap.log)" >/dev/null 2>&1; alerted=1; fi
   else alerted=0; fi

@@ -286,7 +286,7 @@ async function login(remote) {
 }
 
 // Ensure we hold a usable token (cached-and-unexpired, else login).
-async function ensureToken(remote, state, force = false) {
+export async function ensureToken(remote, state, force = false) {
   const nowSec = Math.floor(Date.now() / 1000);
   if (!force && state?.jwt && (!state.jwt_exp || state.jwt_exp - 60 > nowSec)) {
     return { token: state.jwt, email: state.jwt_email };

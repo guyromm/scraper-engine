@@ -61,9 +61,12 @@ export function normalizeManifest(m) {
       // HTML text, via the existing isRaw path), so an app view/compute job can parse those fields from
       // the captured document. Not app-specific — any HTML-scraping app can use it. Pair with an opRule
       // so views match r.op (indexed), never url LIKE.
+      // With jsonScriptMarkers (a string or array, 2026-11-28) only the page's <script type="application/json">
+      // blocks containing a marker are kept, parsed, as a JSON array (src/shared/html-json-blocks.js), instead of
+      // the whole document: Facebook's event pages hold their fields in ~6 of ~160 such blocks (~140 KB of 5 MB).
       rawHtml: (m.capture?.rawHtml || match.rawHtml || [])
         .filter(o => o && o.urlRegex)
-        .map(o => ({ urlPattern: String(o.urlRegex) })),
+        .map(o => ({ urlPattern: String(o.urlRegex), ...(o.jsonScriptMarkers ? { jsonScriptMarkers: o.jsonScriptMarkers } : {}) })),
       // APP-DECLARED CONTENT KEYS (2026-11-13, #269/1): per op, the items + fields its views extract; the capture
       // path hashes them into r_content_key so a first-sighting view can skip repeat captures. See shared/content-key.js.
       contentKeys: (m.capture?.contentKeys || match.contentKeys || [])

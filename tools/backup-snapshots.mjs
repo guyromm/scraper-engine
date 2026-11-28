@@ -14,7 +14,7 @@
 // Usage: node tools/backup-snapshots.mjs <outDir>
 // Exit: 0 ok · non-zero on failure (so the wrapper/monitor can alarm).
 
-import { mkdirSync, writeFileSync, appendFileSync, statSync, readFileSync, existsSync, renameSync } from 'fs';
+import { mkdirSync, writeFileSync, appendFileSync, statSync, readFileSync, existsSync, renameSync, rmSync } from 'fs';
 import { resolve, join, dirname, basename } from 'path';
 
 // INCREMENTAL CHAIN (2026-10-16). A FULL dump of every snapshot table every night took 2-3 h (one table is
@@ -137,14 +137,36 @@ async function main() {
                         : `INCREMENTAL backup on chain from ${chain.full} (${(chain.days || []).length} day(s) so far)`);
   const ranges = {};   // table -> { fromRowid, toRowid, rows, incremental, files }
 
+  // PROGRESS HEARTBEAT (2026-11-27). snap:dump writes a whole table into OPFS snap-transfer/ before this script copies
+  // it out, so on the weekly full the 8 GB real-estate table puts nothing in outDir for ~2.5 h and backup-monitor (which
+  // reads the newest mtime in outDir) called a working dump HUNG after 60 min. While a table dumps, read the size of its
+  // staging files every minute and touch outDir/.progress whenever it grew: a dump that is writing keeps the folder
+  // fresh, one that stopped writing still goes quiet and is reported HUNG. Read-only on OPFS, no DB access.
+  const stagedBytes = (t) => evalPage(conn, `
+      (async () => { try {
+        const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('snap-transfer', { create: false });
+        let n = 0;
+        for await (const [name, h] of dir) if (h.kind === 'file' && name.startsWith(${JSON.stringify(t + '.')}) && !name.includes('__')) n += (await h.getFile()).size;
+        return n;
+      } catch (e) { return 0; } })()`).catch(() => 0);
+  const progressPath = join(outDir, '.progress');
+  const withHeartbeat = async (t, work) => {
+    let last = -1;
+    const tick = setInterval(async () => {
+      const n = await stagedBytes(t);
+      if (n > last) { last = n; try { writeFileSync(progressPath, `${new Date().toISOString()} ${t} ${n}\n`); } catch {} }
+    }, 60_000);
+    try { return await work; } finally { clearInterval(tick); }
+  };
+
   const dumpOne = async (t, sinceRowid) => {
     const spec = { table: t, mode: 'all' };
     if (sinceRowid != null) spec.sinceRowid = sinceRowid;
-    return await evalPage(conn, `
+    return await withHeartbeat(t, evalPage(conn, `
       (async () => { try {
         const r = await chrome.runtime.sendMessage({ type: 'snap:dump', tables: [${JSON.stringify(spec)}], timeRange: null });
         return r || {};
-      } catch (e) { return { __error: String(e && e.message || e) }; } })()`).catch(e => ({ error: e.message }));
+      } catch (e) { return { __error: String(e && e.message || e) }; } })()`).catch(e => ({ error: e.message })));
   };
 
   for (const t of tableNames) {
@@ -240,6 +262,7 @@ async function main() {
   }
   if (!dumped.length) throw new Error('no table could be dumped (all unknown to the extension)');
   conn.close();
+  rmSync(progressPath, { force: true });   // a heartbeat, not part of the backup set
 
   // Record what this folder holds, then advance the chain — only now that EVERY table succeeded.
   writeFileSync(join(outDir, 'RANGES.json'), JSON.stringify({ stamp, kind: fullRun ? 'full' : 'incremental', chainFull: fullRun ? stamp : chain.full, ranges }, null, 1));

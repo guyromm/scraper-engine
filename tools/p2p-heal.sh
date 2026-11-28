@@ -72,7 +72,7 @@ fast_heal_check() {
   local maxid; maxid=$(q "SELECT COALESCE(MAX(id),$last) FROM log WHERE id > $last")
   [ -n "$maxid" ] && st_set last_log_id "$maxid"
   [ -z "$rows" ] && return
-  local names ids hit=""
+  local names ids hit="" hitpid=""
   names=$(trusted | tr 'A-Z' 'a-z')
   ids=$(q "SELECT group_concat(peer_id,' ') FROM p2p_auto_pull WHERE enabled=1")
   while IFS='|' read -r rid msg; do
@@ -85,7 +85,7 @@ fast_heal_check() {
     # 10:56. The fast heal (coturn restart + re-announce) is cheap, so a false positive costs nothing.
     unnamed=0; [ -n "$pid" ] && [ "$nm" = "$(echo "${pid:0:8}" | tr 'A-Z' 'a-z')" ] && unnamed=1
     if { [ -n "$nm" ] && echo "$names" | grep -qx "$nm"; } || { [ -n "$pid" ] && echo " $ids " | grep -q " $pid "; } \
-       || [ "$unnamed" = 1 ]; then hit="$msg"; fi
+       || [ "$unnamed" = 1 ]; then hit="$msg"; hitpid="$pid"; fi
   done <<< "$rows"
   [ -z "$hit" ] && { say "join failures seen, none with a trusted peer"; return; }
   local lf; lf=$(st_get last_fast); lf=${lf:-0}
@@ -93,6 +93,13 @@ fast_heal_check() {
   st_set last_fast "$(date +%s)"
   local c r; c=$(restart_coturn); sleep 2
   r=$(CfT_PORT="${CfT_PORT:-9224}" timeout 40 node "$DIR/tools/p2p-msg.mjs" '{"type":"p2p:reannounce","why":"p2p-heal: trusted-peer handshake failure"}' 2>&1 | tail -1)
+  # A peer that rotated its id (every restart) fails its first room joins and connects a moment later: on 11-25 dev-a
+  # came back 3 times as a new id, each time verified in its trust group and joined to discovery in the same second
+  # as the joinErrors, and each time this escalated a dead link. The heal still runs above; it escalates only when
+  # that peer id has not joined since. A peer that stays away is the absent-peer check's alarm (below).
+  local p8 joined=""; p8=${hitpid:0:8}
+  [ -n "$p8" ] && sleep 10 && joined=$(q "SELECT 1 FROM log WHERE id > (SELECT MAX(id)-3000 FROM log) AND ts >= datetime('now','-3 minutes') AND source='p2p' AND (msg LIKE 'discovery: peer % ($p8) joined' OR msg LIKE 'trust group % ($p8) verified') LIMIT 1")
+  if [ "$joined" = 1 ]; then say "trusted-peer handshake failure, but $p8 joined right after (healed: coturn $c, re-announce ${r:-no reply}): ${hit:0:120}"; return; fi
   notify "handshake with a TRUSTED peer failed — ${hit:0:200} → coturn: $c; re-announce: ${r:-no reply}"
 }
 
