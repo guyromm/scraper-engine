@@ -2096,7 +2096,9 @@ export async function seedHistogram(db, id, numBuckets = 30, yieldLock = null) {
   try {
     // rowid bounds (cheap), then CHUNKED passes over [lo..hi] with the lock released between chunks.
     // A seed holds only rowids range_lo (NULL = 1) .. max_rowid, so its chart scans that window, not the table.
-    const rb = await db.query(`SELECT MIN(rowid) AS lo, MAX(rowid) AS hi FROM "${table}"`);
+    // Two scalar subqueries, not MIN(rowid), MAX(rowid) in one SELECT: SQLite's min/max shortcut applies only to a lone
+    // MIN or MAX, so the combined form scanned the whole table (11 s on a 28.7M-row yad2 table, a histogram timeout).
+    const rb = await db.query(`SELECT (SELECT MIN(rowid) FROM "${table}") AS lo, (SELECT MAX(rowid) FROM "${table}") AS hi`);
     let lo = Number(rb.rows[0]?.lo), hi = Number(rb.rows[0]?.hi);
     if (seed.range_lo != null && Number(seed.range_lo) > lo) lo = Number(seed.range_lo);
     if (seed.max_rowid != null && Number(seed.max_rowid) < hi) hi = Number(seed.max_rowid);
