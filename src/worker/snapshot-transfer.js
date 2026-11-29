@@ -22,6 +22,7 @@ import { sqliteNow } from '../db/sqlite-sql.js';
 import { applyRederivedRows } from './rederive-upsert.js';
 import { commitAncestors } from '../db/scraper-git.js';
 import { PEER_ID_COLS, mapPeerId, peerIdKeyCols } from '../shared/peer-id-map.js';
+import { zipRowProvenance } from '../shared/zip-groups.js';
 
 // Snapshot tables are NOT hardcoded — they are populated from each ENABLED app's manifest
 // (snapshotMap, prefixed by the app's tablePrefix) via refreshSnapshotTables(), called at
@@ -1281,6 +1282,12 @@ export async function snapshotAnalyze(db, filenames, log, onProgress, { keepFile
 const PROVENANCE_COLS = ['imported_at', 'import_peer_id', 'import_peer_name', 'import_source'];
 // 'YYYY-MM-DD HH:MM:SS' UTC — the same text format as SQLite CURRENT_TIMESTAMP, so it compares lexically with
 // the column's own default and with seed cutoffs.
+// ROWS FROM A CONSUMER ZIP CHILD (#37, the maintainer #5391): the subtree ids and our own name for zipRowProvenance, or null for
+// any other sender (real trust group peers keep today's rules exactly).
+async function zipIngestCtx(db, provenance) {
+  if (!provenance?.zipId) return null;
+  return { ids: new Set((provenance.zipPeerIds || []).map(String).concat(String(provenance.peerId))), self: await selfPeerName(db) };
+}
 function _arrivalStamp() { return new Date().toISOString().slice(0, 19).replace('T', ' '); }
 // Does this table carry the P2P provenance columns? Seeded tables normally do (the engine adds them to
 // every app snapshot table), but app_log is seeded too and records provenance in its own `origin`
@@ -1360,6 +1367,9 @@ export async function snapshotIngest(db, filenames, opts, log, onProgress, prove
   // so other queued ops (a seed-dump, health checks) interleave. No-op if absent.
   const yield_ = typeof yieldLock === 'function' ? yieldLock : (() => new Promise(r => setTimeout(r, 0)));
   // provenance: { peerId, peerName } — set on every inserted row if present
+  // { ..., zipId, zipPeerIds } when the sender is a CONSUMER ZIP CHILD of ours (#37): see zipRowProvenance.
+  const zip = await zipIngestCtx(db, provenance);
+  let zipDropped = 0;
 
   const dir = await getSnapDir();
 
@@ -1409,9 +1419,11 @@ export async function snapshotIngest(db, filenames, opts, log, onProgress, prove
         // time at all: P2P freshness (capture -> ingested on the peer) could not be measured, and seedCreate's
         // `imported_at <= cutoff` exclusion never applied to them. Stamp it here, UTC, CURRENT_TIMESTAMP format.
         row.imported_at = _arrivalStamp();
+        const zd = zip ? zipRowProvenance(row, zip.ids, zip.self) : null;
+        if (zd === 'drop') { zipDropped++; return; }
         // Ingesting from a live peer (the sender). Establish who the row's origin is
         // RELATIVE TO US:
-        if (row.import_source === 'peer' && row.import_peer_id) {
+        if (zd === 'keep' || (!zip && row.import_source === 'peer' && row.import_peer_id)) {
           // Sender relayed it from a third party — keep the TRANSITIVE origin as-is.
         } else {
           // Sender scraped it ('local') or it was un-provenanced — to us the origin is
@@ -1435,7 +1447,8 @@ export async function snapshotIngest(db, filenames, opts, log, onProgress, prove
     try { await dir.removeEntry(filename); } catch {}
   }
 
-  log('snap-ingest', `parsed ${totalParsed} rows (${totalRows} records, ${skippedIdOnly} id-only skipped) from ${filenames.length} file(s)`);
+  log('snap-ingest', `parsed ${totalParsed} rows (${totalRows} records, ${skippedIdOnly} id-only skipped) from ${filenames.length} file(s)`
+    + (zip ? `; zip ${provenance.zipId}: ${zipDropped} row(s) claiming to originate here refused` : ''));
 
   if (totalRows === 0) {
     return { total: 0, totalParsed, skippedIdOnly, inserted: 0, skipped: 0, skippedOlder: 0, skippedSame: 0 };
@@ -1666,6 +1679,8 @@ export async function ingestBatch(db, sessionId, rows, log, onProgress, yieldLoc
   const { includeOlder = false, includeSame = false } = acc.opts;
   const provenance = acc.provenance;
   const tm = acc.timing;
+  if (acc.zip === undefined) acc.zip = await zipIngestCtx(db, provenance);
+  const zip = acc.zip;
   let _t = Date.now();
 
   // Group this batch by target table, stamping provenance per row (SAME rules as the
@@ -1675,7 +1690,9 @@ export async function ingestBatch(db, sessionId, rows, log, onProgress, yieldLoc
     acc.totalParsed++;
     if (provenance?.peerId) {
       row.imported_at = _arrivalStamp();   // arrival on THIS host (see the OPFS ingest path)
-      if (!(row.import_source === 'peer' && row.import_peer_id)) {
+      const zd = zip ? zipRowProvenance(row, zip.ids, zip.self) : null;
+      if (zd === 'drop') { acc.zipDropped = (acc.zipDropped || 0) + 1; acc.skipped++; continue; }
+      if (zd === 'stamp' || (!zip && !(row.import_source === 'peer' && row.import_peer_id))) {
         row.import_peer_id = provenance.peerId;
         row.import_peer_name = provenance.peerName || null;
         row.import_source = 'peer';

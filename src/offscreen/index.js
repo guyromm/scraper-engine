@@ -1050,6 +1050,8 @@ async function initP2P() {
 // path). Applied exactly ONCE (guarded by _meta 'bootstrap_applied'); a re-download/reinstall
 // on an already-bootstrapped DB is a no-op. Runs BEFORE initP2P so the row exists when the
 // first catalog arrives.
+function ap0Label(cfg) { return cfg?.autoPullPeer?.peer_label || null; }
+
 async function applyBootstrapConfig() {
   let cfg;
   try {
@@ -1117,6 +1119,30 @@ async function applyBootstrapConfig() {
         console.log(`[offscreen] bootstrap.json: added ${add.length} trust group(s): ${add.map(t => t.label).join(', ')}`);
       }
     } catch (e) { console.warn('[offscreen] trust secret bootstrap failed:', e.message); }
+  }
+
+  // ZIP GROUP (#37 pyramid): the secret this zip shares with the install that built it. Stored as a CHILD entry
+  // (src/shared/zip-groups.js): we trust that parent for code + data of the zip's apps and share our data up to it.
+  // Additive on every boot like the trust secrets, so a wiped consumer rejoins its parent; removing it (Apps page)
+  // and keeping it removed needs the bootstrap file gone too (a re-provisioned zip).
+  if (cfg?.zipGroup?.zipId && typeof cfg.zipGroup.secret === 'string' && cfg.zipGroup.secret.length >= 16) {
+    try {
+      const r = await execWorker('db:query', { sql: `SELECT value FROM _meta WHERE key='p2p_trust_secrets'`, params: [] });
+      let have = []; try { have = JSON.parse(r?.rows?.[0]?.value || '[]'); } catch {}
+      if (!Array.isArray(have)) have = [];
+      const zg = cfg.zipGroup;
+      const label = 'zip:' + String(zg.zipId).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32);
+      const revoked = (await execWorker('db:query', { sql: `SELECT value FROM _meta WHERE key = ?`, params: ['p2p_zip_revoked:' + label.slice(4)] }))?.rows?.[0]?.value;
+      if (!revoked && !have.some((t) => t?.label === label)) {
+        have.push({ label, secret: zg.secret, kind: 'zip', zipId: label.slice(4), role: 'child', apps: Array.isArray(zg.apps) ? zg.apps : [],
+          tables: zg.tables || null, parentName: zg.parentName || ap0Label(cfg), createdAt: new Date().toISOString() });
+        await execWorker('db:exec', {
+          sql: `INSERT INTO _meta (key, value) VALUES ('p2p_trust_secrets', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+          params: [JSON.stringify(have)],
+        });
+        console.log(`[offscreen] bootstrap.json: joined zip group ${label} (parent ${zg.parentName || ap0Label(cfg)})`);
+      }
+    } catch (e) { console.warn('[offscreen] zip group bootstrap failed:', e.message); }
   }
 
   const ap = cfg?.autoPullPeer;

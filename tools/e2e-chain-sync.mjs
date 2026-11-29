@@ -27,8 +27,15 @@
 // ./build.sh which RESTARTS #1's Chrome). It is NOT side-effect-free like e2e-consumer-sync.mjs.
 // The commits are small dummy comment changes; ./app *push is pre-authorized (p2p://local).
 //
-// Usage:  node tools/e2e-chain-sync.mjs [--dev-port 9223] [--timeout 1800] [--skip-update]
+// Usage:  node tools/e2e-chain-sync.mjs [--dev-port 9223] [--timeout 1800] [--skip-update] [--scope app:table[,table]]
 //   --skip-update : stop after step 2 (transitive app+data sync only, no engine push / #4).
+//   --scope       : SCOPED mode (board #37, 2026-11-27). #1 holds many apps and GBs of data, so #2 takes only the named
+//                   app + tables (bootstrap with autoPullDeny + scope, as the Apps-page zip builder writes it), and only
+//                   those tables are counted on #1. Step 2 then builds #3's payload with #2's OWN synthBootstrap
+//                   (window.__buildConsumerZip, source 'running') instead of the test's hand-made bootstrap, after
+//                   checking on #2 that a default zip carries NO trust-group secrets and a trustGroups:true one does
+//                   (a throwaway trust group, added on #2 only for that check and removed right after).
+//   Run it from the tree whose dist/ you want #2 to run (it copies ROOT/dist). Test Chromes need DISPLAY=:98.
 // Exit 0 on all-pass. Standalone raw CDP over global WebSocket.
 
 import { spawn, execFileSync, execSync } from 'node:child_process';
@@ -49,6 +56,12 @@ const DEV_PORT = Number(argOf('--dev-port', '9223'));
 const TIMEOUT_S = Number(argOf('--timeout', '1800'));      // per-hop deadline; 30 min default (3 hops over public relays)
 const ROW_THRESHOLD = Number(argOf('--row-threshold', '0.9'));
 const SKIP_UPDATE = has('--skip-update');
+const SCOPE = (() => {
+  const v = argOf('--scope', '');
+  if (!v) return null;
+  const [app, tl] = v.split(':');
+  return { app, tables: (tl || '').split(',').filter(Boolean) };
+})();
 const PORT2 = 9333, PORT3 = 9444, PORT4 = 9555;
 
 const log = (...a) => console.log('[chain]', ...a);
@@ -99,13 +112,13 @@ async function sendMsg(port, msg, timeoutMs = 30000) {
 const dbQuery = async (port, sql, timeoutMs = 30000, params = []) => (await sendMsg(port, { type: 'db:query', sql, params }, timeoutMs))?.rows || [];
 
 // ---- state readers ----
-async function readState(port, timeoutMs = 30000) {
+async function readState(port, timeoutMs = 30000, onlyTables = null) {
   const displayName = (await dbQuery(port, `SELECT value AS v FROM _meta WHERE key='p2p_display_name'`, timeoutMs))[0]?.v || null;
   const scrapers = await dbQuery(port, `SELECT id, enabled, user_disabled, installed_sha FROM scraper WHERE id <> 'engine' ORDER BY id`, timeoutMs);
   const enabled = scrapers.filter((s) => s.enabled && !s.user_disabled).map((s) => s.id).sort();
   const shaBySlug = Object.fromEntries(scrapers.map((s) => [s.id, s.installed_sha]));
   const tablesResp = await sendMsg(port, { type: 'snap:tables' }, timeoutMs);
-  const tables = tablesResp?.tables || [];
+  const tables = (tablesResp?.tables || []).filter((t) => !onlyTables || onlyTables.includes(t));   // scoped: never COUNT(*) the rest
   const counts = {};
   for (const t of tables) {
     try { counts[t] = Number((await dbQuery(port, `SELECT count(*) AS c FROM "${t}"`, timeoutMs))[0]?.c || 0); }
@@ -191,7 +204,7 @@ async function waitSync(port, target, label, { requireEngineHead = null, require
   return null;
 }
 
-function buildPayload(distSrc, trustPeerLabel, tables, tag) {
+function buildPayload(distSrc, trustPeerLabel, tables, tag, scoped = null) {
   const wd = mkdtempSync(join(tmpdir(), `chain-${tag}-`));
   workDirs.push(wd);
   const extDir = join(wd, 'ext');
@@ -200,6 +213,8 @@ function buildPayload(distSrc, trustPeerLabel, tables, tag) {
   const bootstrap = {
     autoPullPeer: { peer_label: trustPeerLabel, slug: '*', enabled: 1 },
     autoDownload: Object.fromEntries((tables || []).map((t) => [t, { flavors: ['ids', 'data'] }])),
+    // scoped (#37): the same shape synthBootstrap writes for a scoped zip (deny the producer's other apps, limit tables)
+    ...(scoped ? { autoPullDeny: scoped.deny, scope: { apps: [scoped.app], tables, trustGroups: false } } : {}),
     generatedAt: 1,
   };
   writeFileSync(join(extDir, 'bootstrap.json'), JSON.stringify(bootstrap, null, 2));
@@ -213,14 +228,23 @@ async function main() {
 
   // ---- Step 0: preflight #1 ----
   log(`preflight #1 (dev, port ${DEV_PORT})…`);
-  const dev0 = await readState(DEV_PORT).catch((e) => { log('FAIL: cannot read #1:', e.message); process.exit(2); });
+  const dev0 = await readState(DEV_PORT, 30000, SCOPE ? SCOPE.tables : null).catch((e) => { log('FAIL: cannot read #1:', e.message); process.exit(2); });
   if (!dev0.displayName) { log('FAIL: #1 has no P2P displayName'); process.exit(2); }
   if (!dev0.enabled.includes('facebook')) { log(`FAIL: #1 must have facebook enabled (has [${dev0.enabled}])`); process.exit(2); }
   const ENGINE_HEAD_0 = await engineHead(DEV_PORT);
   log(`#1: displayName=${dev0.displayName} enabled=[${dev0.enabled}] engineHEAD=${String(ENGINE_HEAD_0).slice(0, 8)} counts=${JSON.stringify(dev0.counts)}`);
 
+  // Scoped: #2's target is the one app; the rest of #1's apps are denied in #2's bootstrap.
+  let scoped = null;
+  if (SCOPE) {
+    const all = (await dbQuery(DEV_PORT, `SELECT id FROM scraper WHERE id <> 'engine'`)).map((x) => x.id);
+    scoped = { app: SCOPE.app, deny: all.filter((x) => x !== SCOPE.app) };
+    dev0.enabled = [SCOPE.app];
+    log(`scoped: app=${SCOPE.app} tables=[${dev0.tables}] deny=[${scoped.deny}]`);
+  }
+
   // ---- Step 1: #2 consumes #1 ----
-  const p2 = buildPayload(DIST, dev0.displayName, dev0.tables, '2');
+  const p2 = buildPayload(DIST, dev0.displayName, dev0.tables, '2', scoped);
   launchInstance(p2.extDir, p2.profileDir, PORT2);
   if (!await waitCDP(PORT2)) { log('FAIL: #2 CDP never came up'); process.exit(2); }
   log('#2 CDP up — waiting for hands-off sync from #1…');
@@ -233,7 +257,26 @@ async function main() {
 
   // ---- Step 2: #3 consumes #2 (transitive) ----
   const state2 = await readState(PORT2);
-  const p3 = buildPayload(p2.extDir, state2.displayName, state2.tables, '3');   // #3 loads #2's dist (== #1's), trusts #2
+  let p3;
+  if (SCOPE) {
+    // #2's own zip builder (this tree's synthBootstrap). First the secret check: a throwaway trust group on #2.
+    const tg = `e2e-${Date.now().toString(36)}`;
+    const throwaway = [...crypto.getRandomValues(new Uint8Array(24))].map((b) => b.toString(16).padStart(2, '0')).join('');   // never printed
+    const add = await sendMsg(PORT2, { type: 'p2p:set-trust-secret', label: tg, secret: throwaway });
+    if (add?.error) log(`WARN: could not add the throwaway trust group on #2: ${add.error}`);
+    const def = await buildZipFromInstance(PORT2, { source: 'running' }, 'def');
+    const withTg = await buildZipFromInstance(PORT2, { source: 'running', scope: { trustGroups: true } }, 'tg');
+    await sendMsg(PORT2, { type: 'p2p:remove-trust-secret', label: tg }).catch(() => {});
+    const bDef = JSON.parse(readFileSync(join(def.extDir, 'bootstrap.json'), 'utf8'));
+    const bTg = JSON.parse(readFileSync(join(withTg.extDir, 'bootstrap.json'), 'utf8'));
+    check('#2 default zip carries NO trust-group secrets', !('trustSecrets' in bDef), `keys=[${Object.keys(bDef)}]`);
+    check('#2 trustGroups:true zip carries them (opt-in works)', Array.isArray(bTg.trustSecrets) && bTg.trustSecrets.some((t) => t.label === tg), `${(bTg.trustSecrets || []).length} group(s)`);
+    check('#2 default zip trusts #2 by name', bDef.autoPullPeer?.peer_label === state2.displayName, `${bDef.autoPullPeer?.peer_label}`);
+    rmSync(withTg.extDir, { recursive: true, force: true });   // the credential-bearing copy goes right away
+    p3 = { extDir: def.extDir, profileDir: join(dirname(def.extDir), 'profile') };
+  } else {
+    p3 = buildPayload(p2.extDir, state2.displayName, state2.tables, '3');   // #3 loads #2's dist (== #1's), trusts #2
+  }
   launchInstance(p3.extDir, p3.profileDir, PORT3);
   if (!await waitCDP(PORT3)) { log('FAIL: #3 CDP never came up'); process.exit(2); }
   log('#3 CDP up — waiting for TRANSITIVE sync from #2…');
@@ -370,13 +413,22 @@ function pushFacebookDummyCommit(stamp) {
 
 // Produce a consumer zip from a running instance over CDP (window.__buildConsumerZip on host.html),
 // write it to disk, unzip into an ext dir. Returns { sha, extDir }.
-async function buildZipFromInstance(port) {
-  const ws = await pickDashTarget(port);
+async function buildZipFromInstance(port, opts = {}, tag = 'zip') {
+  let ws = await pickDashTarget(port);
+  if (!ws) {
+    // A fresh consumer opens no dashboard tab: open host.html ourselves (extension id from its service worker).
+    const list = await fetch(`http://127.0.0.1:${port}/json`).then((r) => r.json()).catch(() => []);
+    const extId = (list.find((t) => (t.url || '').startsWith('chrome-extension://')) || {}).url?.split('/')[2];
+    if (extId) {
+      await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(`chrome-extension://${extId}/src/dashboard-host/host.html`)}`, { method: 'PUT' }).catch(() => null);
+      for (let i = 0; i < 10 && !ws; i++) { await sleep(1500); ws = await pickDashTarget(port); }
+    }
+  }
   if (!ws) throw new Error(`no host.html target on port ${port} for zip production`);
-  const r = await evalOnTarget(ws, `(async()=>{ try { const z = await window.__buildConsumerZip(); return JSON.stringify({sha:z.sha, b64:z.b64}); } catch(e){ return JSON.stringify({__err:String(e)}); } })()`, 120000);
+  const r = await evalOnTarget(ws, `(async()=>{ try { const z = await window.__buildConsumerZip(${JSON.stringify(opts)}); return JSON.stringify({sha:z.sha, b64:z.b64}); } catch(e){ return JSON.stringify({__err:String(e)}); } })()`, 120000);
   const parsed = JSON.parse(r);
   if (parsed.__err) throw new Error('zip production failed: ' + parsed.__err);
-  const wd = mkdtempSync(join(tmpdir(), 'chain-zip-'));
+  const wd = mkdtempSync(join(tmpdir(), `chain-${tag}-`));
   workDirs.push(wd);
   const zipFile = join(wd, 'engine.zip');
   writeFileSync(zipFile, Buffer.from(parsed.b64, 'base64'));

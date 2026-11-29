@@ -18,6 +18,7 @@
     getTrustGroups, setTrustSecret, removeTrustSecret,
   } from '../lib/p2p.js';
   import { downloadExtensionZip, downloadDevEnv, downloadAppRepo } from '../lib/self-package.js';
+  import { getHashParam, setHashParam } from '../lib/hashstate.js';
 
   let apps = $state([]);
   let engineRepo = $state(null);   // the 'engine' repo row (the RUNTIME, not an app)
@@ -91,6 +92,50 @@
     } catch (e) { error = e.message; zipping = ''; }
   }
 
+  // CONSUMER ZIP BUILDER (board #37 gap 1, #5006). Choose what a zip hands its recipient: which apps, which tables'
+  // data, and whether it may carry this install's trust-group secrets (a CREDENTIAL: off by default, and never needed
+  // for a zip that leaves your own machines; the recipient trusts this peer by its display name without it). The
+  // zip carries no data itself: the recipient pulls the chosen apps and downloads the chosen tables over P2P.
+  // The panel's open state is a URL key (zipb=1), so a refresh lands back on it.
+  let zbOpen = $state(getHashParam('zipb') === '1');
+  let zbByApp = $state([]);       // [{ app, tables[] }] from snap:tables
+  let zbApps = $state({});        // slug -> chosen
+  let zbTables = $state({});      // table -> chosen
+  let zbTrust = $state(false);    // include trust-group secrets (credential)
+  let zbLogs = $state(true);      // log readers' PUBLIC keys only; no secret
+  let zbCollect = $state(false);  // scope.collect: a scoped consumer browses only unless this is set
+  async function zbLoad() {
+    try {
+      const st = await chrome.runtime.sendMessage({ type: 'snap:tables' });
+      zbByApp = (st?.byApp || []).map((g) => ({ app: g.app, tables: [...(g.tables || [])].sort() }));
+    } catch { zbByApp = []; }
+    const a = {}, t = {};
+    for (const x of apps) a[x.id] = !!x.enabled;            // default: the apps enabled here
+    for (const g of zbByApp) for (const tb of g.tables) t[tb] = true;
+    zbApps = a; zbTables = t;
+  }
+  async function zbToggle() {
+    zbOpen = !zbOpen;
+    setHashParam('zipb', zbOpen ? '1' : '');
+    if (zbOpen) await zbLoad();
+  }
+  const zbAppTables = (slug) => zbByApp.find((g) => g.app === slug)?.tables || [];
+  const zbChosenApps = () => apps.filter((a) => zbApps[a.id]).map((a) => a.id);
+  // Only tables of chosen apps, and only the ticked ones; always explicit, so an unticked table is never downloaded.
+  const zbChosenTables = () => zbChosenApps().flatMap((slug) => zbAppTables(slug).filter((t) => zbTables[t]));
+  async function doDownloadScoped() {
+    const scope = { apps: zbChosenApps(), tables: zbChosenTables(), trustGroups: zbTrust === true, logShare: zbLogs, collect: zbCollect === true };
+    if (!scope.apps.length) { error = 'Choose at least one app for the zip.'; return; }
+    zipping = 'packaging…'; error = '';
+    try {
+      const r = await downloadExtensionZip(({ done, total }) => { zipping = `packaging ${done}/${total}…`; }, { scope });
+      zipping = `downloaded ${r.name} (${(r.bytes / 1e6).toFixed(1)} MB): ${scope.apps.length} app(s), ${scope.tables.length} table(s)`
+        + (scope.trustGroups ? ', WITH trust-group secrets (treat the file as a credential)' : ', no secrets');
+      if (r.skipped?.length) error = `WARNING: ${r.skipped.length} file(s) could not be read and were skipped (zip may be incomplete): ${r.skipped.slice(0, 5).join(', ')}${r.skipped.length > 5 ? '…' : ''}. A rebuild (./build.sh) refreshes files.json.`;
+      if (r.bootstrapWarning) error = `NOTE: ${r.bootstrapWarning}`;
+    } catch (e) { error = e.message; zipping = ''; }
+  }
+
   async function doDownloadDevEnv() {
     zipping = 'packaging dev env…'; error = '';
     try {
@@ -148,7 +193,7 @@
 
   onMount(() => {
     mermaid.initialize({ startOnLoad: false, theme: 'default', securityLevel: 'loose', gitGraph: { showCommitLabel: true } });
-    refresh();
+    refresh().then(() => { if (zbOpen) zbLoad(); });   // panel restored from the URL (zipb=1) needs the app list first
   });
 
   const short = (sha) => (sha ? String(sha).slice(0, 10) : '—');
@@ -408,12 +453,46 @@
     <div class="actions">
       <label class="ai"><input type="checkbox" checked={autoInstall} onchange={toggleAutoInstall} /> auto-install peer apps (disabled)</label>
       <label class="ai" title="Advertise app CODE to peers even for apps you have not enabled, so they can be seeded onward. Never shares collected data — that rides on the per-app data rooms, which this does not affect. Apps always arrive disabled at the other end."><input type="checkbox" checked={shareDisabled} onchange={toggleShareDisabled} /> seed disabled apps to peers</label>
-      <button onclick={doDownloadSelf} disabled={!!zipping && zipping.startsWith('packaging')} title="Built, runnable extension (.zip) — unzip + Load unpacked. The consumer install.">⬇ Extension (.zip)</button>
+      <button onclick={doDownloadSelf} disabled={!!zipping && zipping.startsWith('packaging')} title="Built, runnable extension (.zip) — unzip + Load unpacked. The consumer install. Carries no trust-group secrets.">⬇ Extension (.zip)</button>
+      <button onclick={zbToggle} class:on={zbOpen} title="Choose the apps, tables and secrets a consumer zip hands its recipient">⚙ Build a consumer zip…</button>
       <button onclick={doDownloadDevEnv} disabled={!!zipping && zipping.startsWith('dev env')} title="Full engine dev env: a git repo with history + tools + tmux.sh. unzip → git checkout -f HEAD → npm install → ./build.sh">⬇ Dev env (.zip)</button>
       {#if zipping}<span class="zipmsg">{zipping}</span>{/if}
       <button onclick={refresh}>Refresh</button>
     </div>
   </div>
+
+  {#if zbOpen}
+    <div class="zipb">
+      <h3>Build a consumer zip</h3>
+      <p class="zb-sub">The recipient installs the extension, pulls the chosen apps from this peer and downloads only the
+        chosen tables over P2P. Nothing else of this install travels with it.</p>
+      {#each apps as a (a.id)}
+        <div class="zb-app">
+          <label><input type="checkbox" bind:checked={zbApps[a.id]} /> <strong>{a.name || a.id}</strong>
+            {#if !a.enabled}<span class="zb-dim">(disabled here)</span>{/if}</label>
+          {#if zbApps[a.id] && zbAppTables(a.id).length}
+            <div class="zb-tables">
+              {#each zbAppTables(a.id) as t (t)}
+                <label><input type="checkbox" bind:checked={zbTables[t]} /> <code>{t}</code></label>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/each}
+      <div class="zb-opts">
+        <label title="Readers' PUBLIC keys only: the recipient can share its logs with this install's log readers. Carries no secret."><input type="checkbox" bind:checked={zbLogs} /> let the recipient share its logs with this install's log readers</label>
+        <label title="Off: the recipient only browses the data it downloads, and the apps' capture targets are not seeded. On: it collects with the apps' own config, like this install."><input type="checkbox" bind:checked={zbCollect} /> the recipient collects too (seeds the apps' capture targets)</label>
+        <label class="zb-warn"><input type="checkbox" bind:checked={zbTrust} /> include this install's trust-group secrets</label>
+        {#if zbTrust}
+          <div class="zb-warn-box">A trust-group secret is a CREDENTIAL: whoever holds the zip joins your trust groups and is
+            trusted with every app and table by every member. Only for another install of your own; never for a zip that
+            leaves your machines.</div>
+        {/if}
+      </div>
+      <button onclick={doDownloadScoped} disabled={!!zipping && zipping.startsWith('packaging')}>⬇ Download this zip</button>
+      {#if zipping}<span class="zipmsg">{zipping}</span>{/if}
+    </div>
+  {/if}
 
   <!-- ENGINE OUT OF DATE — the most important thing on this screen when it applies. MV3 forbids an
        extension updating itself, so a stale install stays stale FOREVER until the user re-installs by
@@ -569,13 +648,13 @@
   <!-- TRUST GROUPS -->
   <section>
     <h3>Trust groups <span class="sub">anyone holding the same secret is trusted peer-wide (app code + data), whatever identity it shows</span></h3>
-    {#if trustGroups.length === 0}
+    {#if trustGroups.filter((g) => !g.zip).length === 0}
       <p class="hint">No trust secrets. Add one below — every instance that holds the same secret trusts the others automatically.</p>
     {:else}
       <table>
         <thead><tr><th>Group</th><th>Secret</th><th>Room</th><th>Trusted peers now</th><th></th></tr></thead>
         <tbody>
-          {#each trustGroups as g (g.label)}
+          {#each trustGroups.filter((g) => !g.zip) as g (g.label)}
             <tr>
               <td><div class="name">{g.label}</div></td>
               <td><code title="first 2 characters … length">{g.secretHint}</code></td>
@@ -594,6 +673,30 @@
       {#if tgMsg}<span class="err">{tgMsg}</span>{/if}
     </form>
   </section>
+
+  <!-- CONSUMER ZIPS (#37 pyramid): one group per zip; parent = a zip built here, child = the zip this install came from -->
+  {#if trustGroups.some((g) => g.zip)}
+    <section>
+      <h3>Consumer zips <span class="sub">each zip has its own secret: built here = it sends its data up to us; built elsewhere = we take code + data from that parent and send ours up</span></h3>
+      <table>
+        <thead><tr><th>Zip</th><th>Role</th><th>Apps</th><th>Parent</th><th>Members (depth)</th><th>Created</th><th></th></tr></thead>
+        <tbody>
+          {#each trustGroups.filter((g) => g.zip) as g (g.label)}
+            <tr>
+              <td><div class="name">{g.zip.zipId}</div>{#if g.zip.note}<div class="sub">{g.zip.note}</div>{/if}{#if !g.joined}<div class="sub">(room not joined: P2P off?)</div>{/if}</td>
+              <td>{g.zip.role === 'parent' ? 'built here' : 'built by parent'}</td>
+              <td>{g.zip.apps?.length ? g.zip.apps.join(', ') : 'all'}</td>
+              <td>{g.zip.role === 'child' ? (g.zip.parentName || '—') : 'this install'}</td>
+              <td>{#if g.zip.members?.length}{g.zip.members.map((m) => `${m.name} (${m.depth})`).join(', ')}{:else}—{/if}</td>
+              <td>{g.zip.createdAt ? String(g.zip.createdAt).slice(0, 16).replace('T', ' ') : '—'}</td>
+              <td class="rowact"><button title="Leave this zip's rooms and refuse its data from now on (its past rows stay, attributed; purge is a separate step, see docs/CONSUMER-EXTENSIONS.md)"
+                onclick={() => { if (confirm(`Revoke zip ${g.zip.zipId}? Its rooms are left at once and nothing more is taken from it.`)) dropTrustGroup(g.label); }}>Revoke</button></td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </section>
+  {/if}
 
   <!-- 3. RELATIONS -->
   {#if analysis}
@@ -690,6 +793,15 @@
   .actions { display: flex; align-items: center; gap: 12px; }
   .ai { font-size: 12px; color: #666; }
   .zipmsg { font-size: 12px; color: #1a73e8; }
+  .zipb { border: 1px solid #dadce0; border-radius: 6px; padding: 10px 14px; margin: 8px 0 14px; background: #fafbfc; }
+  .zipb h3 { margin: 0 0 4px; font-size: 15px; }
+  .zb-sub { margin: 0 0 8px; font-size: 12px; color: #5f6368; }
+  .zb-app { margin: 4px 0; }
+  .zb-tables { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 2px 0 6px 22px; font-size: 12px; }
+  .zb-dim { color: #80868b; font-size: 12px; }
+  .zb-opts { display: flex; flex-direction: column; gap: 4px; margin: 8px 0; font-size: 13px; }
+  .zb-warn { color: #b3261e; }
+  .zb-warn-box { background: #fce8e6; color: #b3261e; border-radius: 4px; padding: 6px 8px; font-size: 12px; }
   h2 { margin: 0 0 12px; } h3 { margin: 18px 0 8px; font-size: 14px; }
   .sub { font-size: 12px; font-weight: 400; color: #888; margin-left: 8px; }
   .upd { border: 1px solid #ccc; border-radius: 6px; padding: 8px 12px; margin: 8px 0; }

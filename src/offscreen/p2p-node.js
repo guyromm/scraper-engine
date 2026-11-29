@@ -22,6 +22,10 @@ import { StreamDecoder } from '../shared/zstd-frames.js';
 import { createVirtualTorrent, createPreloadedStore, createFileStore, createOnDemandStore, SNAPSHOT_TABLES, setSnapshotTables, WT_TRACKERS, regenerateFrame, sha1Hex } from '../shared/virtual-torrent.js';
 import { selectRangeDownloads, rangeDiff, tableDiff, RANGE_DL_DEFAULTS, INGEST_RULE_VER, analysisStaleForRule2, verdictStaleForRule2 } from '../shared/range-download.js';
 import { planTableRanges, isDeltaSeed, isLegacyDelta, planLegacyDelta, deltaFoldRows, deltaCarriesNewRows } from '../shared/seed-ranges.js';
+import {
+  normalizeTrustEntry, splitGates, isZipEntry, isZipLabel, zipHasApp, catalogForGate, engineCatalogForGate, isZipParent,
+  zipDataInGrant, zipDataOutGrant, zipCodeInGrant, zipCodeOutAllowed, zipLabel,
+} from '../shared/zip-groups.js';
 
 // TURN relay for peers that can't establish direct ICE (e.g. same-LAN mDNS
 // obfuscation, symmetric NAT).
@@ -368,14 +372,29 @@ const WT_RTC_CONFIG = { iceServers: ICE_SERVERS };
 // instance shares and receives nothing (a fresh public install). The secret itself never leaves this module; the
 // key and the tag are one-way SHA-256 derivations. With several trust groups the FIRST by label is the rooms' group.
 // Not a switch: there is no ungated mode. Old (v1) peers can't reach v2 peers, so both instances move in one window.
-let _roomGate = null;   // { key, tag, label } or null when no trust secret is configured
-async function computeRoomGate() {
-  const list = (await loadTrustSecrets()).sort((a, b) => a.label.localeCompare(b.label));
-  if (!list.length) { _roomGate = null; return null; }
-  const h = async (pfx) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(pfx + list[0].secret)))]
+// ZIP GROUPS (#37 pyramid, 2026-11-29): a consumer zip carries its own secret (src/shared/zip-groups.js). The PRIMARY
+// gate (the existing discovery + data rooms below) is still the first REAL trust group by label, so an install with real
+// groups behaves exactly as before; only without one is a zip group primary (a consumer built from a zip). Every other
+// zip group gets SIDE rooms of its own (a discovery room + one data room per zip app, _zipRooms), with the zip's policy.
+let _roomGate = null;   // { key, tag, label, entry } or null when no trust secret is configured
+let _sideGates = [];    // [{ key, tag, label, entry }] zip groups that are not the primary gate
+async function deriveGate(entry) {
+  const h = async (pfx) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(pfx + entry.secret)))]
     .map((b) => b.toString(16).padStart(2, '0')).join('');
-  _roomGate = { key: await h('yad2-rooms-key-v2:'), tag: (await h('yad2-rooms-name-v2:')).slice(0, 12), label: list[0].label };
+  return { key: await h('yad2-rooms-key-v2:'), tag: (await h('yad2-rooms-name-v2:')).slice(0, 12), label: entry.label, entry };
+}
+async function computeRoomGate() {
+  const { primary, side } = splitGates(await loadTrustSecrets());
+  _roomGate = primary ? await deriveGate(primary) : null;
+  _sideGates = [];
+  for (const e of side) _sideGates.push(await deriveGate(e));
   return _roomGate;
+}
+// The zip entry of a gate tag (primary or side), or null for a real group / unknown tag.
+function zipEntryOfTag(tag) {
+  if (_roomGate?.tag === tag) return isZipEntry(_roomGate.entry) ? _roomGate.entry : null;
+  const g = _sideGates.find((x) => x.tag === tag);
+  return g && isZipEntry(g.entry) ? g.entry : null;
 }
 // Re-derive the gate after the trust secrets change (UI, import, tools/p2p-trust-sync, a zip's bootstrap). If the
 // rooms' group changed, leave every discovery/data room and join the new gated ones (or none without a secret).
@@ -383,9 +402,11 @@ async function regateRooms(why) {
   if (!wtClient) return;   // P2P not started
   const prev = _roomGate?.tag || null;
   await computeRoomGate();
+  syncZipRooms().catch((e) => logMsg(`zip rooms: ${e?.message || e}`));   // side gates come and go on their own
   if ((_roomGate?.tag || null) === prev) return;
   persistP2p('warn', `P2P rooms re-gated (${why}): ${_roomGate ? `trust group '${_roomGate.label}'` : 'no trust group: gated rooms left, no data shared (the public code room is unaffected)'}`);
   for (const slug of [...dataRooms.keys()]) leaveDataRoom(slug);
+  leaveZipRooms();
   try { discRoom?.leave(); } catch {}
   discRoom = null; _discCatalogAction = null;
   if (_roomGate) { joinDiscoveryRoom(); await syncDataRooms(); }
@@ -1023,22 +1044,25 @@ function rangeSeedEntries(slug) {
 // Broadcast the engine catalog on discovery + each enabled app's data catalog on its data room.
 // A missing room = silent no-advertise, so we log per-room seed counts for observability.
 function broadcastAllCatalogs() {
-  if (localEngineCatalog) for (const acts of _codeRooms.values()) acts.catalog.send(localEngineCatalog);   // gated + public code rooms
-  for (const [slug, action] of dataCatalogActions) {
-    const cat = localDataCatalogs.get(slug);
-    if (action && cat) action.send(cat);
-  }
+  // gated + public code rooms; a zip room gets only the zip's apps + engine (#37)
+  if (localEngineCatalog) for (const [kind, acts] of _codeRooms) acts.catalog.send(engineCatalogForGate(entryOfKind(kind), localEngineCatalog));
+  const slugs = new Set(dataCatalogActions.keys());
+  for (const [, z] of _zipRooms) for (const slug of z.data.keys()) slugs.add(slug);
+  for (const slug of slugs) sendDataCatalog(slug);
 }
 
 // Rebuild + broadcast everything: engine catalog + every joined app's data catalog. Used by the
 // heartbeat and after any enable/disable/receive that changes what we offer.
 async function refreshAllCatalogs() {
   await refreshEngineCatalog();
-  for (const slug of dataRooms.keys()) await refreshDataCatalog(slug);
+  const slugs = new Set(dataRooms.keys());
+  for (const [, z] of _zipRooms) for (const slug of z.data.keys()) slugs.add(slug);
+  for (const slug of slugs) await refreshDataCatalog(slug);
 }
 
 // ---- Heartbeat: periodic re-broadcast + stale peer pruning ----
 
+let _zipMembersUpAt = 0;
 function startHeartbeat() {
   stopHeartbeat();
   heartbeatTimer = setInterval(() => {
@@ -1072,6 +1096,11 @@ function startHeartbeat() {
     // download (watchdog, 0 progress) is re-picked after TRANSIENT_RETRY_MS without waiting for a
     // new catalog. computeDownloadQueue/scheduleAutoDownloads do NO DB work, so this is heartbeat-safe.
     scheduleAutoDownloads();
+    // A child reports the members below it to its parent every ~10 min (one small read; #37 attribution).
+    if (now - _zipMembersUpAt > 600_000) {
+      _zipMembersUpAt = now;
+      for (const e of _zipEntryByLabel.values()) if (e.role === 'child') sendZipMembersUp(e).catch(() => {});
+    }
   }, HEARTBEAT_MS);
 }
 
@@ -1246,6 +1275,7 @@ function rejoinAllRooms() {
   // connection (see _trackedPCs). Close every connection; WebTorrent wires reconnect, Trystero renegotiates.
   persistP2p('warn', `room watchdog: closed ${closeAllPeerConnections()} peer connection(s) (stale shared peers get evicted)`);
   for (const slug of [...dataRooms.keys()]) leaveDataRoom(slug);
+  leaveZipRooms();
   rejoinDiscoveryRoom();   // also re-syncs the trust rooms
   syncDataRooms().catch((e) => logMsg(`data rooms: ${e?.message || e}`));
 }
@@ -1370,6 +1400,7 @@ function joinDiscoveryRoom() {
 
   // 4 / 4b / 4d. Engine catalog + code transfer (bundles, commit graphs): the same wiring as the public code room.
   wireCodeRoom(room, 'disc');
+  if (isZipEntry(_roomGate.entry)) wireZipMembers(room, _roomGate.entry);   // the primary gate is a zip (#37)
 
   // 4c. ENCRYPTED OPERATIONAL LOG EXCHANGE.
   // Deliberately a REQUEST/RESPONSE pair on the DISCOVERY room, not a data room: engine logs are not
@@ -1416,7 +1447,7 @@ function joinDiscoveryRoom() {
   room.onPeerJoin = (peerId) => {
     logMsg(`disc peer ${peerLabel(peerId)} joined`);
     persistP2p('info', `discovery: peer ${peerLabel(peerId)} (${String(peerId).slice(0, 8)}) joined`);
-    if (localEngineCatalog) _codeRooms.get('disc')?.catalog.send(localEngineCatalog, { target: peerId });
+    if (localEngineCatalog) _codeRooms.get('disc')?.catalog.send(engineCatalogForGate(_roomGate?.entry, localEngineCatalog), { target: peerId });
     broadcastState();
   };
   room.onPeerLeave = (peerId) => {
@@ -1445,6 +1476,13 @@ function wireCodeRoom(room, kind) {
   };
   _codeRooms.set(kind, acts);
   if (kind === 'disc') _discCatalogAction = acts.catalog;
+  // ZIP ROOMS (#37): the primary 'disc' room when the primary gate is a zip, or a side zip room ('zdisc:<tag>'). In a zip
+  // room a PARENT serves only the zip's apps + engine, public line only (like the public code room), to members; it takes
+  // no code from children. A CHILD's code from its parent goes through shouldAutoPull (zipCodeInFrom).
+  const zent = () => entryOfKind(kind);
+  const zipRoom = () => isZipEntry(zent());
+  const zipParentRoom = () => zipRoom() && zent().role === 'parent';
+  const zipMember = (peerId) => zipEntriesOfPeer(peerId).some((e) => e.zipId === zent()?.zipId);
 
   const serveBundle = async (req, peerId) => {
     const slug = req.slug;
@@ -1464,7 +1502,7 @@ function wireCodeRoom(room, kind) {
       const tag = `bundle v2 '${slug}' for ${peerLabel(peerId)}`;
       try {
         // The public code room serves only the public line of a repo (scraper-git.js publicExportSet); trust rooms get all.
-        const plan = await _execWorker('scraper:export-plan', { slug, have: Array.isArray(req.have) ? req.have : [], publicOnly: kind === 'pub' });
+        const plan = await _execWorker('scraper:export-plan', { slug, have: Array.isArray(req.have) ? req.have : [], publicOnly: kind === 'pub' || zipRoom() });
         if (plan?.error || !Array.isArray(plan?.parts)) throw new Error(plan?.error || 'export plan failed');
         const n = Math.max(1, plan.parts.length);
         const head = { slug: plan.slug, scraperId: plan.scraperId, tablePrefix: plan.tablePrefix, v: 2, parts: n };
@@ -1484,7 +1522,7 @@ function wireCodeRoom(room, kind) {
       return;
     }
     try {
-      const bundle = await _execWorker('scraper:export-bundle', { slug, publicOnly: kind === 'pub' });
+      const bundle = await _execWorker('scraper:export-bundle', { slug, publicOnly: kind === 'pub' || zipRoom() });
       if (bundle?.error || !Array.isArray(bundle?.objects)) throw new Error(bundle?.error || 'export returned no objects');
       logMsg(`sending bundle '${slug}'@${String(bundle.head).slice(0,8)} (${bundle.objects.length} objects) to ${peerLabel(peerId)}`);
       await acts.sendBundle.send(bundle, { target: peerId });   // awaited: the serve slot is held until it has gone out
@@ -1510,6 +1548,11 @@ function wireCodeRoom(room, kind) {
       if (!queuePublicServe(peerId, () => serveBundle(req, peerId))) logMsg(`public code room: bundle '${slug}' for ${peerLabel(peerId)} not queued (busy)`);
       return;
     }
+    if (zipRoom() && !isTrustGroupPeer(peerId)) {
+      // A zip room: a parent serves the zip's apps + engine to a verified member; a child serves no code there.
+      if (!zipParentRoom() || !zipMember(peerId) || !zipCodeOutAllowed(zent(), slug)) { logMsg(`zip room: bundle '${String(slug).slice(0, 40)}' for ${peerLabel(peerId)} not served (outside the zip or not a member)`); return; }
+      return serveBundle(req, peerId);
+    }
     // Belt and braces (#185): the room is gated by the trust secret, but code is served only to a peer that ALSO
     // verified in a trust room this session. An unverified asker retries after its trust handshake.
     // PUBLIC CODE (#185 plan section 12 E / 13): with _meta.p2p_public_code = '1' an install serves its CODE repos (apps
@@ -1523,6 +1566,8 @@ function wireCodeRoom(room, kind) {
   acts.sendBundle.onMessage = async (bundle, context) => {
     const peerId = context.peerId;
     // H2 (#185 plan 13.1): on the public room, take only a bundle we asked THIS peer for (a request or a waiter).
+    // A parent's zip room: nothing is taken from a child (we never ask a child for code).
+    if (zipParentRoom() && !isTrustGroupPeer(peerId)) { logMsg(`zip room: bundle '${String(bundle?.slug).slice(0, 40)}' from child ${peerLabel(peerId)} ignored (no code from children)`); return; }
     if (kind === 'pub' && !bundleWasAsked(peerId, bundle?.slug)) { logMsg(`public code room: unsolicited bundle '${String(bundle?.slug).slice(0, 40)}' from ${peerLabel(peerId)} ignored`); return; }
     if (bundle?.error) {   // the peer refused (e.g. store too big for one message): say so, never import
       persistP2p('warn', `peer ${peerLabel(peerId)} could not send '${bundle.slug}': ${String(bundle.error).slice(0, 220)}`);
@@ -1618,8 +1663,9 @@ function wireCodeRoom(room, kind) {
     const peerId = context.peerId;
     if (!req?.slug) return;
     if (kind === 'pub' && (!(await publicCodeOn()) || !localEngineCatalog?.scrapers?.some((x) => x?.slug === req.slug))) return;
+    if (zipRoom() && !isTrustGroupPeer(peerId) && (!zipParentRoom() || !zipMember(peerId) || !zipCodeOutAllowed(zent(), req.slug))) return;
     try {
-      const graph = await _execWorker('scraper:export-graph', { slug: req.slug, publicOnly: kind === 'pub' });
+      const graph = await _execWorker('scraper:export-graph', { slug: req.slug, publicOnly: kind === 'pub' || zipRoom() });
       acts.sendGraph.send({ reqId: req.reqId, slug: req.slug, graph }, { target: peerId });
     } catch (e) {
       acts.sendGraph.send({ reqId: req.reqId, slug: req.slug, error: e.message }, { target: peerId });
@@ -1689,6 +1735,14 @@ function wireCodeRoom(room, kind) {
     recordPeerScrapers(peerId, engineCatalog);
     // Unsolicited apps are never downloaded from a stranger (plan 13.1): a public peer's apps are listed (recorded above)
     // for the user to install from the Apps page, and updates to repos we already have arrive download-only.
+    // A child's catalog in our zip room (we are the parent): recorded, never acted on (no code from children, not even
+    // as an update candidate). Its name keeps zip_member current.
+    if (zipRoom() && !isTrustGroupPeer(peerId)) {
+      if (engineCatalog.displayName) for (const e of zipEntriesOfPeer(peerId)) recordZipMember(e, peerId, engineCatalog.displayName, 0, null);
+      if (zipParentRoom()) return;
+      // A child's zip room: siblings hold the same secret; act only on the parent's catalog.
+      if (!isZipParent(zent(), engineCatalog.displayName || peerDisplayName(peerId)) && !isPeerWideWhitelisted(peerId)) return;
+    }
     if (kind === 'disc') maybeAutoInstall(peerId, engineCatalog);
     maybeAutoPullMerge(peerId, engineCatalog);   // #52: auto-pull+merge from whitelisted peers
   };
@@ -1701,7 +1755,13 @@ function wireCodeRoom(room, kind) {
 // the user decides (plan 13). _meta.p2p_public_code = '0' keeps an instance out of the room (our dev instances until
 // the cutover: their repos still carry the private history). Checked every reconcile.
 const PUBLIC_CODE_ROOM = 'code-v1-public';
-const _codeRooms = new Map();   // 'disc' | 'pub' -> { room, catalog, reqBundle, sendBundle, reqGraph, sendGraph }
+const _codeRooms = new Map();   // 'disc' | 'pub' | 'zdisc:<tag>' -> { room, catalog, reqBundle, sendBundle, reqGraph, sendGraph }
+// The trust entry behind a code room: 'disc' = the primary gate's, 'zdisc:<tag>' = that zip's, 'pub' = none.
+function entryOfKind(kind) {
+  if (kind === 'disc') return _roomGate?.entry || null;
+  if (typeof kind === 'string' && kind.startsWith('zdisc:')) return zipEntryOfTag(kind.slice(6));
+  return null;
+}
 let pubRoom = null;
 function inCodeRoom(kind, peerId) {
   try { return !!_codeRooms.get(kind)?.room?.getPeers?.()?.[peerId]; } catch { return false; }
@@ -1709,6 +1769,7 @@ function inCodeRoom(kind, peerId) {
 // The room to reach a peer on: the gated room when the peer is there, else the public one.
 function codeActsFor(peerId) {
   if (inCodeRoom('disc', peerId)) return _codeRooms.get('disc');
+  for (const k of _codeRooms.keys()) if (k.startsWith('zdisc:') && inCodeRoom(k, peerId)) return _codeRooms.get(k);   // a zip side room (#37)
   if (inCodeRoom('pub', peerId)) return _codeRooms.get('pub');
   return _codeRooms.get('disc') || _codeRooms.get('pub') || null;
 }
@@ -1788,20 +1849,30 @@ function joinDataRoom(slug) {
   dataWantActions.set(slug, want);
   want.onMessage = (msg, context) => { handleSeedWant(slug, msg, context.peerId).catch((e) => logMsg(`seedwant failed: ${e.message}`)); };
 
-  droom.onPeerJoin = (peerId) => {
-    const cat = localDataCatalogs.get(slug);
-    if (cat) action.send(cat, { target: peerId });
-  };
+  droom.onPeerJoin = (peerId) => { sendDataCatalog(slug, peerId); };
   droom.onPeerLeave = (peerId) => {
     peerDisplayName(peerId);   // remember its name before the entry goes (lastKnownPeerName)
     dataPeers.get(slug)?.delete(peerId);
     broadcastState();
   };
-  action.onMessage = (dataCatalog, context) => {
-    const peerId = context.peerId;
+  action.onMessage = (dataCatalog, context) => onDataCatalog(slug, dataCatalog, context.peerId, _roomGate?.entry || null);
+  // Advertise our seeds for this app to whoever's already here.
+  refreshDataCatalog(slug).then(() => sendDataCatalog(slug)).catch(() => {});
+}
+
+// A peer's data catalog for `slug`, from the primary data room or a zip side room (`entry` = that room's zip entry, or
+// null/real group). Every room feeds the same per-app peer map, so the download queue sees them all; WHO may be
+// downloaded from is decided in scheduleAutoDownloads (dataInAllowed).
+function onDataCatalog(slug, dataCatalog, peerId, entry) {
+  {
+    // A child's zip room: siblings hold the same secret. Their catalogs are not taken in (we never download from them).
+    if (isZipEntry(entry) && entry.role === 'child' && !isTrustGroupPeer(peerId) && !isPeerWideWhitelisted(peerId)
+        && !isZipParent(entry, dataCatalog?.displayName || peerDisplayName(peerId))) return;
+    if (isZipEntry(entry) && dataCatalog?.displayName) recordZipMember(entry, peerId, dataCatalog.displayName, 0, null);
     const now = new Date().toISOString();
     logMsg(`received data-catalog(${slug}) from ${peerLabel(peerId)} (${dataCatalog.seeds?.length || 0} seeds, ${dataCatalog.rangeSeeds?.length || 0} closed ranges)`);
-    const peers = dataPeers.get(slug);
+    let peers = dataPeers.get(slug);
+    if (!peers) { peers = new Map(); dataPeers.set(slug, peers); }   // a slug only a zip side room carries
     const existing = peers.get(peerId);
     peers.set(peerId, {
       displayName: dataCatalog.displayName || null,
@@ -1815,9 +1886,30 @@ function joinDataRoom(slug) {
     invalidateStalePeerAnalysis(peerId, { seeds: dataCatalog.seeds || [] });
     broadcastState();
     scheduleAutoDownloads();
-  };
-  // Advertise our seeds for this app to whoever's already here.
-  refreshDataCatalog(slug).then(() => { const c = localDataCatalogs.get(slug); if (c) action.send(c); }).catch(() => {});
+  }
+}
+
+// SEND OUR DATA CATALOG for `slug` (to one peer, or everyone) on every room it belongs to: the primary data room and
+// each zip side room that carries the app, each scoped by its gate (src/shared/zip-groups.js catalogForGate). A real
+// trust group gets the catalog as before. In a CHILD-role zip room it goes only to the parent (siblings are there too).
+function sendDataCatalog(slug, target = null) {
+  const cat = localDataCatalogs.get(slug);
+  if (!cat) return;
+  sendCatalogVia(dataCatalogActions.get(slug), dataRooms.get(slug), _roomGate?.entry || null, slug, cat, target);
+  for (const [, z] of _zipRooms) { const d = z.data.get(slug); if (d) sendCatalogVia(d.action, d.room, z.gate.entry, slug, cat, target); }
+}
+function childMaySendTo(entry, peerId) { return isPeerWideWhitelisted(peerId) || isZipParent(entry, peerDisplayName(peerId)); }
+function sendCatalogVia(action, room, entry, slug, cat, target) {
+  if (!action) return;
+  if (!isZipEntry(entry)) { if (target) action.send(cat, { target }); else action.send(cat); return; }   // real group: as before
+  const scoped = catalogForGate(entry, slug, cat);
+  if (!scoped) return;
+  let peers = {};
+  try { peers = room?.getPeers?.() || {}; } catch {}
+  const ids = target ? (peers[target] ? [target] : []) : Object.keys(peers);
+  if (entry.role === 'child') { for (const pid of ids) if (childMaySendTo(entry, pid)) action.send(scoped, { target: pid }); return; }
+  if (target) { if (ids.length) action.send(scoped, { target }); return; }
+  action.send(scoped);
 }
 
 // Leave the DATA room for `slug`: stop advertising/receiving its seeds, drop its peer state.
@@ -1839,6 +1931,131 @@ async function syncDataRooms() {
   const want = new Set(enabled.map(a => a.app));
   for (const slug of want) joinDataRoom(slug);
   for (const slug of [...dataRooms.keys()]) if (!want.has(slug)) leaveDataRoom(slug);
+  await syncZipRooms(enabled);
+}
+
+// ---- ZIP SIDE ROOMS (#37 pyramid) ----
+// One discovery room + one data room per zip app for every zip group that is not the primary gate (typically: each zip
+// this install BUILT, on an install whose primary gate is a real trust group). Same room names and keys as the other
+// side derives from the zip's secret, so the child (for which the zip is usually its primary gate) meets us there.
+const _zipRooms = new Map();   // gate tag -> { gate, disc, data: Map<slug, { room, action, want }> }
+async function syncZipRooms(enabledApps = null) {
+  if (!discRoom || !wtClient) { leaveZipRooms(); return; }
+  const want = new Map(_sideGates.map((g) => [g.tag, g]));
+  for (const tag of [..._zipRooms.keys()]) if (!want.has(tag)) leaveZipRoom(tag, 'zip removed');
+  const enabled = enabledApps || await refreshEnabledApps();
+  for (const [tag, gate] of want) {
+    let z = _zipRooms.get(tag);
+    if (!z) z = joinZipDisc(gate);
+    const slugs = new Set(enabled.map((a) => a.app).filter((slug) => zipHasApp(gate.entry, slug)));
+    for (const slug of slugs) if (!z.data.has(slug)) joinZipData(z, slug);
+    for (const slug of [...z.data.keys()]) if (!slugs.has(slug)) { try { z.data.get(slug).room.leave(); } catch {} z.data.delete(slug); }
+  }
+}
+function joinZipDisc(gate) {
+  const e = gate.entry;
+  persistP2p('info', `zip ${e.zipId}: joining its rooms (we are the ${e.role}; apps ${e.apps.join(',') || 'all'})`);
+  const cfg = { ...ROOM_CONFIG, password: gate.key };
+  const disc = joinRoom(cfg, `disc-v2-${gate.tag}`, {
+    onJoinError: (d) => { logMsg(`zip ${e.zipId} discovery joinError: ${d.error}`); recordJoinError(`zip(${e.zipId})`, d); },
+  });
+  const kind = 'zdisc:' + gate.tag;
+  wireCodeRoom(disc, kind);
+  wireZipMembers(disc, e);
+  disc.onPeerJoin = (peerId) => {
+    logMsg(`zip ${e.zipId}: peer ${peerLabel(peerId)} joined its discovery room`);
+    if (localEngineCatalog) _codeRooms.get(kind)?.catalog.send(engineCatalogForGate(e, localEngineCatalog), { target: peerId });
+    broadcastState();
+  };
+  disc.onPeerLeave = (peerId) => { peerDisplayName(peerId); broadcastState(); };
+  const z = { gate, disc, data: new Map() };
+  _zipRooms.set(gate.tag, z);
+  return z;
+}
+function joinZipData(z, slug) {
+  const e = z.gate.entry;
+  const room = joinRoom({ ...ROOM_CONFIG, password: z.gate.key }, `data-${slug}-v2-${z.gate.tag}`, {
+    onJoinError: (d) => { logMsg(`zip ${e.zipId} data(${slug}) joinError: ${d.error}`); recordJoinError(`zip(${e.zipId}):data(${slug})`, d); },
+  });
+  const action = room.makeAction('seeds');
+  const want = room.makeAction('seedwant');
+  want.onMessage = (msg, context) => { handleSeedWant(slug, msg, context.peerId).catch((err) => logMsg(`seedwant failed: ${err.message}`)); };
+  action.onMessage = (cat, context) => onDataCatalog(slug, cat, context.peerId, e);
+  room.onPeerJoin = (peerId) => { sendDataCatalog(slug, peerId); };
+  room.onPeerLeave = (peerId) => { peerDisplayName(peerId); if (!dataRooms.get(slug)?.getPeers?.()?.[peerId]) dataPeers.get(slug)?.delete(peerId); broadcastState(); };
+  z.data.set(slug, { room, action, want });
+  refreshDataCatalog(slug).then(() => sendDataCatalog(slug)).catch(() => {});
+}
+function leaveZipRoom(tag, why) {
+  const z = _zipRooms.get(tag);
+  if (!z) return;
+  for (const [, d] of z.data) { try { d.room.leave(); } catch {} }
+  try { z.disc.leave(); } catch {}
+  _codeRooms.delete('zdisc:' + tag);
+  _zipRooms.delete(tag);
+  persistP2p('info', `zip ${z.gate.entry.zipId}: left its rooms (${why})`);
+}
+function leaveZipRooms() { for (const tag of [..._zipRooms.keys()]) leaveZipRoom(tag, 'P2P rooms reset'); }
+// The want action to reach `peerId` for `slug`: the primary data room when the peer is there, else a zip side room.
+function wantActionFor(peerId, slug) {
+  try { if (dataRooms.get(slug)?.getPeers?.()?.[peerId]) return dataWantActions.get(slug); } catch {}
+  for (const [, z] of _zipRooms) { const d = z.data.get(slug); try { if (d?.room?.getPeers?.()?.[peerId]) return d.want; } catch {} }
+  return dataWantActions.get(slug) || null;
+}
+
+// ---- ZIP MEMBERS (attribution, the maintainer #5391) ----
+// Every peer id met in a zip room goes into zip_member (all ids: a peer gets a new one per page load). A CHILD also
+// reports up the members of ITS OWN zips (its descendants), so the top of the tree can attribute a relayed row's
+// origin to the branch it came through. A row from zip Z = import_peer_id in zip_member(zip_id = Z).
+const _zipMemberSeen = new Map();   // `${zipId}:${peerId}` -> { at, named } of the last write (one per 10 min per member)
+function recordZipMember(entry, peerId, name, depth, via) {
+  if (!isZipEntry(entry) || !peerId) return;
+  const k = `${entry.zipId}:${peerId}`, now = Date.now();
+  const last = _zipMemberSeen.get(k);
+  // First sight, a name we did not have yet, or a refresh of last_seen at most every 10 min.
+  if (last && now - last.at < 600_000 && (last.named || !name)) return;
+  _zipMemberSeen.set(k, { at: now, named: !!name || !!last?.named });
+  _execWorker('db:exec', {
+    sql: `INSERT INTO zip_member (zip_id, peer_id, peer_name, role, depth, via_peer_id) VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT(zip_id, peer_id) DO UPDATE SET peer_name = COALESCE(excluded.peer_name, zip_member.peer_name),
+            depth = MIN(zip_member.depth, excluded.depth),
+            via_peer_id = CASE WHEN excluded.depth < zip_member.depth THEN excluded.via_peer_id ELSE zip_member.via_peer_id END,
+            last_seen = CURRENT_TIMESTAMP`,
+    params: [entry.zipId, String(peerId), name ? String(name).slice(0, 80) : null, entry.role, Number(depth) || 0, via ? String(via) : null],
+  }).catch((e) => logMsg(`zip_member write failed: ${e.message}`));
+}
+const _zipMemberActions = new Map();   // zipId -> makeAction('zipmembers') on that zip's discovery room
+function wireZipMembers(room, entry) {
+  const act = room.makeAction('zipmembers');
+  _zipMemberActions.set(entry.zipId, act);
+  act.onMessage = (msg, context) => {
+    // We are the PARENT of this zip and a verified member reports the members below it.
+    const peerId = context.peerId;
+    if (entry.role !== 'parent' || !zipEntriesOfPeer(peerId).some((x) => x.zipId === entry.zipId)) return;
+    const list = Array.isArray(msg?.members) ? msg.members.slice(0, 2000) : [];
+    for (const m of list) {
+      if (!m?.peer_id || String(m.peer_id) === String(peerId)) continue;
+      recordZipMember(entry, String(m.peer_id).slice(0, 64), m.peer_name || null, (Number(m.depth) || 0) + 1, peerId);
+    }
+    if (list.length) logMsg(`zip ${entry.zipId}: ${peerLabel(peerId)} reported ${list.length} member(s) below it`);
+  };
+}
+// As a CHILD of zip `entry`: send the parent every member of the zips WE built (our subtree), so it can attribute rows
+// we relay up. Sent on joining and on the heartbeat (zipMembersHeartbeat).
+async function sendZipMembersUp(entry) {
+  if (!isZipEntry(entry) || entry.role !== 'child') return;
+  const act = _zipMemberActions.get(entry.zipId);
+  if (!act) return;
+  let rows = [];
+  try {
+    const r = await _queryWorker(`SELECT peer_id, peer_name, depth FROM zip_member WHERE role = 'parent' ORDER BY last_seen DESC LIMIT 2000`, []);
+    rows = r?.rows || [];
+  } catch { return; }
+  if (!rows.length) return;
+  const room = _roomGate?.entry?.zipId === entry.zipId ? discRoom : [..._zipRooms.values()].find((z) => z.gate.entry.zipId === entry.zipId)?.disc;
+  let peers = {};
+  try { peers = room?.getPeers?.() || {}; } catch {}
+  for (const pid of Object.keys(peers)) if (childMaySendTo(entry, pid)) act.send({ members: rows }, { target: pid });
 }
 
 // A peer's advertised display name — now on the DISCOVERY channel (engine catalog).
@@ -1877,6 +2094,7 @@ function stopP2P() {
 
   // Leave every data room, then the discovery room.
   for (const slug of [...dataRooms.keys()]) leaveDataRoom(slug);
+  leaveZipRooms();
   leaveTrustRooms();
   if (discRoom) { try { discRoom.leave(); } catch {} discRoom = null; }
   _discCatalogAction = null;
@@ -2554,17 +2772,18 @@ const warmClosed = new Map();          // seedId → ms of the last want (LRU of
 const _seedWantSeen = new Map();       // `${peerId}:${seedId}` → ms (per-peer rate limit)
 let _warmChain = Promise.resolve();
 async function handleSeedWant(slug, msg, peerId) {
-  if (!isTrustGroupPeer(peerId)) return;   // #185: warm ranges only for a trust-verified peer (rooms are gated too)
   const seedId = Number(msg?.seedId);
   const s = closedRanges.get(seedId);
   if (!s || tableToApp.get(s.table_name) !== slug) return;   // not ours / not a closed range of this app
+  // #185: warm ranges only for a trust-verified peer (rooms are gated too); a zip member only for what the zip shares.
+  if (!isTrustGroupPeer(peerId) && !zipDataOutTo(peerId, slug, s.table_name)) return;
   const k = `${peerId}:${seedId}`, now = Date.now();
   if (now - (_seedWantSeen.get(k) || 0) < SEEDWANT_PEER_MIN_MS) return;
   _seedWantSeen.set(k, now);
   warmClosed.set(seedId, now);
   if (activeTorrents.has(seedId)) {   // already warm: just make sure the asker has the magnet
     const cat = localDataCatalogs.get(slug);
-    if (cat) dataCatalogActions.get(slug)?.send(cat, { target: peerId });
+    if (cat) sendDataCatalog(slug, peerId);
     return;
   }
   _warmChain = _warmChain.then(async () => {
@@ -2583,7 +2802,7 @@ async function handleSeedWant(slug, msg, peerId) {
         persistP2p('info', `↑ closed range #${seedId} ${shortTable(s.table_name)}.${s.flavor} [${s.range_lo}..${s.max_rowid}] is EMPTY (no rows left in it): recorded as 0 rows, no longer advertised (asked by ${peerLabel(peerId)})`);
         await refreshDataCatalog(slug);
         const cat = localDataCatalogs.get(slug);
-        if (cat) dataCatalogActions.get(slug)?.send(cat);
+        if (cat) sendDataCatalog(slug);
         return;
       }
       const floorRaw = await metaValue('p2p_range_min_headroom_bytes');
@@ -2613,7 +2832,7 @@ async function handleSeedWant(slug, msg, peerId) {
     }
     await refreshDataCatalog(slug);
     const cat = localDataCatalogs.get(slug);
-    if (cat) dataCatalogActions.get(slug)?.send(cat);
+    if (cat) sendDataCatalog(slug);
     broadcastState();
   }).catch((e) => persistP2p('warn', `warm closed range #${seedId} failed: ${e.message}`));   // persisted: a failing warm was invisible for 19 days (#351)
 }
@@ -2637,11 +2856,11 @@ function requestWarmRanges() {
   const now = Date.now();
   for (const { peerId, seed } of rangeWarmWanted) {
     if (n >= 2) break;
-    if (!isPeerWideWhitelisted(peerId)) continue;
+    if (!isPeerWideWhitelisted(peerId) && !zipDataInFrom(peerId, tableToApp.get(seed.table))) continue;
     const mk = warmMissKey(peerId, seed);
     const miss = _warmMiss.get(mk);
     if (miss && now < miss.next) continue;   // backed off: this range was asked before and no magnet came
-    const want = dataWantActions.get(tableToApp.get(seed.table));
+    const want = wantActionFor(peerId, tableToApp.get(seed.table));   // the room that peer is in (primary or a zip's)
     if (!want) continue;
     try { want.send({ seedId: seed.id }, { target: peerId }); } catch { continue; }
     rangeWarmAsked.set(seed.infohash || `${peerId}:${seed.id}`, now);
@@ -3048,6 +3267,34 @@ async function waitForIngestHeadroom(fileName) {
     await new Promise((r) => setTimeout(r, 60_000));
   }
 }
+// PROVENANCE FOR AN INGEST (#37, the maintainer #5391). From a real trust group peer (or anyone not our zip child): { peerId,
+// peerName }, as before. From a CONSUMER ZIP CHILD: also zipId + the ids of that zip's subtree (zip_member), so the
+// worker keeps a relayed row's origin only when it is inside the subtree, attributes everything else to the sender,
+// and refuses rows claiming to originate here (src/shared/zip-groups.js zipRowProvenance). Every stored row from zip
+// Z then has import_peer_id in zip_member(zip_id = Z).
+async function ingestProvenance(peerId, peerName) {
+  let z = zipChildOf(peerId);
+  if (!z && !isTrustGroupPeer(peerId)) {
+    // Not in a zip room right now (e.g. a staged file ingested after a restart, the sender's session gone): the DB still
+    // knows the id if it was ever met as one of our zip children.
+    try {
+      const r = await _queryWorker(`SELECT zip_id FROM zip_member WHERE peer_id = ? AND role = 'parent' LIMIT 1`, [String(peerId)]);
+      const zid = r?.rows?.[0]?.zip_id;
+      if (zid) z = { zipId: zid, role: 'parent', kind: 'zip', label: zipLabel(zid) };
+    } catch {}
+  }
+  if (!z) return { peerId, peerName };
+  // A REVOKED zip (its secret removed): nothing more is taken from it, not even a file that finished downloading before.
+  if (!_zipEntryByLabel.has(z.label)) throw new Error(`zip ${z.zipId} was revoked: its data is no longer taken`);
+  recordZipMember(z, peerId, peerName, 0, null);
+  let ids = [String(peerId)];
+  try {
+    const r = await _queryWorker(`SELECT peer_id FROM zip_member WHERE zip_id = ? LIMIT 5000`, [z.zipId]);
+    ids = [...new Set([...ids, ...(r?.rows || []).map((x) => String(x.peer_id))])];
+  } catch {}
+  return { peerId, peerName, zipId: z.zipId, zipPeerIds: ids };
+}
+
 function queuedIngest(fileName, provenance) {
   const run = async () => {
     try {
@@ -3202,7 +3449,7 @@ async function runAnalyzeOnce(dlKey, fileName) {
       let ingestResult = null;
       let ingestError = null;
       try {
-        ingestResult = await queuedIngest(fileName, { peerId, peerName });
+        ingestResult = await queuedIngest(fileName, await ingestProvenance(peerId, peerName));
       } catch (err) {
         // Whole-call failure (e.g. timeout). snap:ingest is best-effort internally,
         // so a thrown error here means the call itself failed before returning
@@ -3707,7 +3954,9 @@ function scheduleAutoDownloads() {
     const c = candidates.shift();
     const lane = dlLaneOf(c.seed);
     if (laneBusy(lane) >= DL_SLOTS) continue;   // that lane is full; a candidate for the other lane may follow
-    if (!isPeerWideWhitelisted(c.peerId)) {
+    // A CONSUMER ZIP (#37): a parent takes a child's data for the zip's apps (treated as our own, #5388 (b)); a child
+    // takes its parent's. Everyone else needs peer-wide trust as before.
+    if (!isPeerWideWhitelisted(c.peerId) && !zipDataInFrom(c.peerId, tableToApp.get(c.seed.table))) {
       if (!_autoDlSkipUntrustedLogged) { _autoDlSkipUntrustedLogged = true; logMsg(`↓ skip auto-download from ${peerLabel(c.peerId)} — not peer-wide-trusted (available for manual pull)`); }
       continue;
     }
@@ -4428,8 +4677,8 @@ async function loadTrustSecrets() {
   try {
     const r = await _queryWorker(`SELECT value FROM _meta WHERE key='p2p_trust_secrets'`, []);
     const v = JSON.parse(r?.rows?.[0]?.value || '[]');
-    return (Array.isArray(v) ? v : []).filter(x => x && typeof x.secret === 'string' && x.secret.length >= 8)
-      .map(x => ({ label: String(x.label || 'group').slice(0, 40), secret: x.secret }));
+    // Zip entries keep their extra fields (kind, zipId, role, apps, tables, parentName); see src/shared/zip-groups.js.
+    return (Array.isArray(v) ? v : []).map(normalizeTrustEntry).filter(Boolean);
   } catch { return []; }
 }
 
@@ -4440,7 +4689,32 @@ async function saveTrustSecrets(list) {
   });
 }
 
-function isTrustGroupPeer(peerId) { return (_trustGroupPeers.get(peerId)?.size || 0) > 0; }
+// A REAL trust group member: full peer-wide trust, as before. A peer met only in a consumer zip's trust room is NOT
+// (zip labels are 'zip:<id>'); what it may do is decided per zip by the policy in src/shared/zip-groups.js.
+function isTrustGroupPeer(peerId) {
+  const set = _trustGroupPeers.get(peerId);
+  if (!set) return false;
+  for (const l of set) if (!isZipLabel(l)) return true;
+  return false;
+}
+// The zip entries whose trust room this peer verified in (it holds that zip's secret).
+let _zipEntryByLabel = new Map();   // 'zip:<id>' -> entry, refreshed by syncTrustRooms
+function zipEntriesOfPeer(peerId) {
+  const out = [];
+  for (const l of _trustGroupPeers.get(peerId) || []) { const e = _zipEntryByLabel.get(l); if (e) out.push(e); }
+  return out;
+}
+function zipPeerName(peerId) { return peerDisplayName(peerId) || null; }
+// Policy wrappers (null = not granted by any zip). A real trust group peer is handled by the existing checks.
+function zipDataInFrom(peerId, slug) { return zipDataInGrant(zipEntriesOfPeer(peerId), zipPeerName(peerId), slug); }
+function zipDataOutTo(peerId, slug, table) { return zipDataOutGrant(zipEntriesOfPeer(peerId), zipPeerName(peerId), slug, table); }
+function zipCodeInFrom(peerId, slug) { return zipCodeInGrant(zipEntriesOfPeer(peerId), zipPeerName(peerId), slug); }
+// The zip in which this peer is OUR CHILD (we are the parent), for ingest provenance. A real group peer: null.
+function zipChildOf(peerId) {
+  if (isTrustGroupPeer(peerId)) return null;
+  for (const e of zipEntriesOfPeer(peerId)) if (e.role === 'parent') return e;
+  return null;
+}
 
 function _trustPeerLeft(peerId, label) {
   const set = _trustGroupPeers.get(peerId);
@@ -4453,7 +4727,9 @@ function _trustPeerLeft(peerId, label) {
 async function syncTrustRooms() {
   if (!discRoom) return;   // P2P inactive
   const want = new Map();
-  for (const t of await loadTrustSecrets()) want.set(await trustRoomName(t.secret), t);
+  const all = await loadTrustSecrets();
+  _zipEntryByLabel = new Map(all.filter(isZipEntry).map((e) => [e.label, e]));
+  for (const t of all) want.set(await trustRoomName(t.secret), t);
   for (const [name, t] of [..._trustRooms]) {
     if (want.has(name)) continue;
     try { t.room.leave(); } catch {}
@@ -4479,6 +4755,12 @@ async function syncTrustRooms() {
     room.onPeerJoin = (peerId) => {
       if (!_trustGroupPeers.has(peerId)) _trustGroupPeers.set(peerId, new Set());
       _trustGroupPeers.get(peerId).add(t.label);
+      if (isZipEntry(t)) {
+        // A ZIP MEMBER, not a peer-wide trust: recorded for attribution (zip_member), its rights come from the zip policy.
+        logMsg(`zip ${t.zipId} (${t.role === 'parent' ? 'we built it' : 'we were built from it'}): ${peerLabel(peerId)} holds its secret`);
+        recordZipMember(t, peerId, peerDisplayName(peerId), 0, null);
+        setTimeout(() => sendZipMembersUp(t), 5_000);   // a child tells its parent who is below it (descendants)
+      } else
       logMsg(`trust group '${t.label}': ${peerLabel(peerId)} holds the secret → trusted peer-wide`);
       persistP2p('info', `trust group '${t.label}': ${peerLabel(peerId)} (${String(peerId).slice(0, 8)}) verified`);
       _trustVerifiedIds.add(peerId); const dn = peerDisplayName(peerId); if (dn) _trustVerifiedNames.add(dn);
@@ -4570,7 +4852,12 @@ function autoPullRowMatchesPeer(row, peerId) {
   if (!row.peer_label) return false;
   const dn = peerDisplayName(peerId);
   if (!dn || row.peer_label !== dn) return false;
-  return !row.enabled || isTrustGroupPeer(peerId) || _trustRooms.size === 0;
+  // A CONSUMER ZIP'S PARENT (#37, found by the e2e 11-29): the zip's bootstrap row names the parent, but a zip child
+  // always has a trust room (its zip's), and the parent is not a real trust-group peer, so the row never matched: the
+  // child pulled the engine (zipCodeInFrom) yet never installed or enabled the zip's apps. The row matches when the peer
+  // verified in OUR child zip's room under that parent name; appInConsumerScope still limits which apps.
+  return !row.enabled || isTrustGroupPeer(peerId) || _trustRooms.size === 0
+    || zipEntriesOfPeer(peerId).some((e) => e.role === 'child' && isZipParent(e, dn));
 }
 
 // _meta.p2p_public_code: on unless '0' = join the public code room and serve code repos to untrusted peers. Cached 60 s.
@@ -4642,7 +4929,8 @@ function shouldAutoPull(peerId, slug) {
   }
   const m = exact || wide;
   if (m) return !!m.enabled;            // an explicit row (incl. a disabling one) wins
-  return isTrustGroupPeer(peerId);       // else: holding a shared trust secret = peer-wide trust
+  if (isTrustGroupPeer(peerId)) return true;   // else: holding a shared trust secret = peer-wide trust
+  return !!zipCodeInFrom(peerId, slug);  // a consumer zip's parent, for the zip's apps (#37); never a child
 }
 
 // Has the user/bootstrap explicitly DENIED this app from this peer (an exact (peer, slug) row with
@@ -4698,7 +4986,7 @@ async function maybeAutoPullMerge(peerId, catalog) {
     // importBundle advances engine installed_sha). Without this, a consumer never receives the engine
     // at all (its scraper table has no engine row), so it can neither self-update nor re-advertise it.
     if (s.isEngine || s.slug === 'engine') {
-      if (isPeerWideWhitelisted(peerId)) {
+      if (isPeerWideWhitelisted(peerId) || zipCodeInFrom(peerId, 'engine')) {
         let engHead = null;
         try { const r = await _queryWorker(`SELECT installed_sha FROM scraper WHERE id='engine'`, []); engHead = r?.rows?.[0]?.installed_sha || null; } catch {}
         const ekey = `${peerId}:engine`;
@@ -5132,6 +5420,31 @@ async function autoReseedCheckInner() {
     const allSeeds = Array.isArray(seedResult?.seeds) ? seedResult.seeds
       : Array.isArray(seedResult) ? seedResult : [];
     syncClosedRanges(allSeeds);
+    // A TABLE THAT GOT ITS FIRST ROWS AFTER P2P STARTED HAD NO SEED UNTIL A RESTART (#37 e2e, 2026-11-29). First seeds were
+    // cut only at P2P start (autoCreateSeeds) or after a P2P ingest, and this check only refreshes EXISTING seeds. So a
+    // fresh consumer's own collection (or any table first filled by the snapshot tick) was never offered, and in the
+    // pyramid a new child's data never went up until its Chrome restarted. One cheap EXISTS per unseeded table, then the
+    // same seed pass + activation as after an ingest.
+    {
+      const seeded = new Set(allSeeds.map((s) => s.table_name));
+      let unseededWithRows = false;
+      for (const t of Object.keys(SNAPSHOT_TABLES)) {
+        if (seeded.has(t) || t === 'app_log') continue;   // app_log: autoCreateSeeds applies its own sharing rule
+        const ex = await _queryWorker(`SELECT 1 AS ok FROM "${t}" LIMIT 1`, []).catch(() => null);
+        if (ex?.rows?.length) { unseededWithRows = true; break; }
+      }
+      if (unseededWithRows && !_activating.size) {
+        // autoCreateSeedsINNER: this check already runs inside serializeSeedPlan; autoCreateSeeds() would queue behind
+        // itself on the same chain and deadlock every later seed plan (caught by the e2e, 11-29).
+        const newIds = await autoCreateSeedsInner();
+        for (const id of newIds) {
+          if (!activeTorrents.has(id)) { try { await activateSeed(id); } catch (e) { logMsg(`↑ failed to activate seed #${id}: ${e.message}`); } }
+        }
+        // Return only when a seed was actually cut: a table the pass cannot (or will not) seed would otherwise make every
+        // tick return here and starve the refresh of every existing seed below.
+        if (newIds.length) { await refreshAndBroadcast(); broadcastState(); return; }
+      }
+    }
     if (allSeeds.length === 0) return;
 
     const now = Date.now();
@@ -5579,17 +5892,60 @@ async function handleMessage(msg) {
     // TRUST GROUPS (shared secrets). The secret itself is never returned — only labels, room ids and who is
     // currently trusted through each group.
     case 'p2p:get-trust-groups': {
+      // zip_member summary for the Apps page's Consumer zips list: distinct names (a peer gets a new id per page load).
+      async function zipMembersSummary(zipId) {
+        try {
+          const r = await _queryWorker(`SELECT COALESCE(peer_name, substr(peer_id, 1, 8)) AS name, COUNT(*) AS ids, MIN(depth) AS depth,
+                                               MAX(last_seen) AS last_seen FROM zip_member WHERE zip_id = ? GROUP BY 1 ORDER BY 3, 4 DESC LIMIT 200`, [zipId]);
+          return r?.rows || [];
+        } catch { return []; }
+      }
       const list = await loadTrustSecrets();
       const groups = [];
       for (const t of list) {
         const name = await trustRoomName(t.secret);
         const peers = [..._trustGroupPeers.entries()].filter(([, set]) => set.has(t.label)).map(([pid]) => peerLabel(pid));
-        groups.push({ label: t.label, room: name, joined: _trustRooms.has(name), peers, secretHint: t.secret.slice(0, 2) + '…' + t.secret.length });
+        groups.push({ label: t.label, room: name, joined: _trustRooms.has(name), peers, secretHint: t.secret.slice(0, 2) + '…' + t.secret.length,
+          ...(isZipEntry(t) ? { zip: { zipId: t.zipId, role: t.role, apps: t.apps, tables: t.tables, parentName: t.parentName, note: t.note, createdAt: t.createdAt,
+            members: await zipMembersSummary(t.zipId) } } : {}) });
       }
       return { groups };
     }
     case 'p2p:export-trust-secrets': {   // FULL secrets — only for packaging a zip (self-package.js)
-      return { secrets: await loadTrustSecrets() };
+      // REAL trust groups only: a zip's own secret goes only into that zip (p2p:zip-create), never into another one.
+      return { secrets: (await loadTrustSecrets()).filter((t) => !isZipEntry(t)) };
+    }
+    // CONSUMER ZIP GROUP (#37 pyramid, the maintainer 11-29: zips pre-trust the instance that generated them and share data back to
+    // it). Mints a fresh secret for ONE zip, stores the parent entry here and returns what the zip's bootstrap carries.
+    // { apps?: [slug], tables?: { slug: [table] } | [table], note? } -> { zipId, secret, apps, tables, parentName }
+    case 'p2p:zip-create': {
+      if (!displayName) return { error: 'this install has no P2P display name yet (connect P2P once): the child could not recognise its parent' };
+      const bytes = crypto.getRandomValues(new Uint8Array(32));
+      const secret = [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+      const zipId = [...crypto.getRandomValues(new Uint8Array(6))].map((b) => b.toString(16).padStart(2, '0')).join('');
+      const apps = Array.isArray(msg.apps) ? msg.apps.map(String).filter(Boolean) : [];
+      let tables = null;
+      if (Array.isArray(msg.tables) && msg.tables.length) {
+        // a flat table list (the builder panel's form): group by app
+        tables = {};
+        for (const t of msg.tables) { const slug = tableToApp.get(t); if (slug) (tables[slug] ||= []).push(String(t)); }
+      } else if (msg.tables && typeof msg.tables === 'object') tables = msg.tables;
+      const entry = normalizeTrustEntry({ kind: 'zip', zipId, role: 'parent', secret, apps, tables, parentName: displayName,
+        note: msg.note || null, createdAt: new Date().toISOString() });
+      const list = await loadTrustSecrets();
+      list.push(entry);
+      await saveTrustSecrets(list);
+      await regateRooms(`zip ${zipId} created`);
+      await syncTrustRooms();
+      persistP2p('info', `zip ${zipId}: created (apps ${apps.join(',') || 'all'}${tables ? ', scoped tables' : ''}${entry.note ? ', for ' + entry.note : ''}); its rooms are joined, its secret is only in the zip`);
+      broadcastState();
+      return { zipId, secret, apps: entry.apps, tables: entry.tables, parentName: displayName };
+    }
+    case 'p2p:zip-members': {   // { zipId } -> the peers recorded for one zip (attribution)
+      try {
+        const r = await _queryWorker(`SELECT peer_id, peer_name, role, depth, via_peer_id, first_seen, last_seen FROM zip_member WHERE zip_id = ? ORDER BY depth, last_seen DESC LIMIT 1000`, [String(msg.zipId || '')]);
+        return { members: r?.rows || [] };
+      } catch (e) { return { error: e.message }; }
     }
     // Re-read this instance's extra ICE servers after the SW stored them ('ice:set'). Urls only in the reply.
     case 'p2p:reload-ice': {
@@ -5600,6 +5956,7 @@ async function handleMessage(msg) {
     case 'p2p:set-trust-secret': {   // { label, secret } — adds, or replaces the secret of an existing label
       const label = String(msg.label || '').trim().slice(0, 40), secret = String(msg.secret || '');
       if (!label) return { error: 'label required' };
+      if (isZipLabel(label)) return { error: "labels starting with 'zip:' are consumer zips (made by the zip builder)" };
       if (secret.length < 8) return { error: 'secret must be at least 8 characters' };
       const list = (await loadTrustSecrets()).filter(t => t.label !== label);
       list.push({ label, secret });
@@ -5615,6 +5972,14 @@ async function handleMessage(msg) {
       const next = list.filter(t => t.label !== msg.label);
       if (next.length === list.length) return { error: 'no such group' };
       await saveTrustSecrets(next);
+      if (isZipLabel(msg.label)) {
+        // REVOKE ONE ZIP (#37): its rooms are left below; rows it sent stay, attributed (zip_member). The marker keeps
+        // a consumer's bootstrap.json from re-adding the group on its next boot. Purging its rows is a separate,
+        // explicit DELETE (docs/CONSUMER-EXTENSIONS.md).
+        await _execWorker('db:exec', { sql: `INSERT INTO _meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+          params: ['p2p_zip_revoked:' + String(msg.label).slice(4), new Date().toISOString()] });
+        persistP2p('warn', `zip ${String(msg.label).slice(4)}: REVOKED — its rooms are left and nothing more is taken from it`);
+      }
       await regateRooms(`trust group '${msg.label}' removed`);
       await syncTrustRooms();
       broadcastState();

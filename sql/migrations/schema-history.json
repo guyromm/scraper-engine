@@ -6,7 +6,7 @@
    "id": 0,
    "name": "baseline",
    "destructive": false,
-   "createdAt": "2026-11-29T18:05:22+00:00",
+   "createdAt": "2026-11-29T20:52:39+02:00",
    "spec": {
     "tables": {
      "_compute_asset": {
@@ -2194,6 +2194,59 @@
         "type": "TEXT",
         "notnull": 0,
         "dflt": null,
+        "pk": 0
+       }
+      },
+      "uniques": []
+     },
+     "zip_member": {
+      "columns": {
+       "zip_id": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 1
+       },
+       "peer_id": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": null,
+        "pk": 2
+       },
+       "peer_name": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "role": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "depth": {
+        "type": "INTEGER",
+        "notnull": 1,
+        "dflt": "0",
+        "pk": 0
+       },
+       "via_peer_id": {
+        "type": "TEXT",
+        "notnull": 0,
+        "dflt": null,
+        "pk": 0
+       },
+       "first_seen": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
+        "pk": 0
+       },
+       "last_seen": {
+        "type": "TEXT",
+        "notnull": 1,
+        "dflt": "CURRENT_TIMESTAMP",
         "pk": 0
        }
       },

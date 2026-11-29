@@ -98,15 +98,23 @@ function triggerDownload(blob, name) {
  *   peer-wide '*' row (most-specific wins), so only the listed apps are installed.
  * - tables: every other seeded table is written as { enabled: false } in autoDownload, since the code
  *   default auto-downloads every table of an enabled app from a trusted peer.
- * - trustGroups: false leaves the trust-group secrets out, so the consumer trusts only this peer.
+ * - pyramid: by DEFAULT (the maintainer 11-29, #37) every zip gets a NEW secret of its own (p2p:zip-create): the recipient trusts
+ *   THIS install for code + data of the zip's apps and shares its own collected data back up to it; this install serves
+ *   it only the zip's apps/tables and never takes code from it. Revocable per zip (Apps page). pyramid: false = no zip
+ *   group (the recipient then trusts this peer by display name only and gets code, not data).
+ * - trustGroups: the trust-group secrets go into the zip ONLY with trustGroups: true (board #37, #5006). Default: none,
+ *   so the consumer trusts only this peer by display name. A secret is a credential; a zip that leaves this install
+ *   must never carry it unless its builder explicitly asked for that (e.g. a zip for another install of their own).
  * Returns { bootstrap|null, warning|null }.
  */
 async function synthBootstrap(scope = null) {
   try {
-    // TRUST GROUPS: the zip carries this install's shared trust secrets, so the recipient trusts (and is
-    // trusted by) every holder automatically. Read FIRST: they work even without a display name.
+    // TRUST GROUPS: OPT-IN ONLY (board #37, #5006, 2026-11-27). With scope.trustGroups === true the zip carries this
+    // install's shared trust secrets, so the recipient trusts (and is trusted by) every holder automatically. It used
+    // to be opt-OUT, so the plain 'Download extension' button shipped every trust-group secret to whoever got the zip.
+    // Read FIRST: they work even without a display name.
     let trustSecrets = [];
-    if (scope?.trustGroups !== false) {
+    if (scope?.trustGroups === true) {
       try { trustSecrets = (await chrome.runtime.sendMessage({ type: 'p2p:export-trust-secrets' }))?.secrets || []; } catch {}
     }
     const id = await chrome.runtime.sendMessage({ type: 'scraper:self-identity' });
@@ -158,8 +166,18 @@ async function synthBootstrap(scope = null) {
       if (Array.isArray(rd?.readers) && rd.readers.length) logShare = { readers: rd.readers.map((r) => ({ id: r.id, publicJwk: r.publicJwk })) };
     } catch { /* older worker without log sharing — zip simply carries no log config */ }
 
+    // ZIP GROUP (#37 pyramid, default on): a fresh secret for THIS zip only. The parent entry is stored here by
+    // p2p:zip-create; the zip carries the child side. The secret is a credential of this one zip: the zip itself is.
+    let zipGroup = null;
+    if (scope?.pyramid !== false) {
+      const z = await chrome.runtime.sendMessage({ type: 'p2p:zip-create', apps: scope?.apps || [], tables: scope?.tables || null, note: scope?.zipNote || null });
+      if (z?.error || !z?.secret) throw new Error(`zip group: ${z?.error || 'no secret returned'}`);
+      zipGroup = { zipId: z.zipId, secret: z.secret, apps: z.apps, tables: z.tables, parentName: z.parentName };
+    }
+
     const bootstrap = {
       autoPullPeer: { peer_label: label, slug: '*', enabled: 1 },
+      ...(zipGroup ? { zipGroup } : {}),
       // scope.peers: more producers' display names to trust the same way (board #43: a public-IP peer for a NATed user).
       ...(Array.isArray(scope?.peers) && scope.peers.length
         ? { extraPullPeers: scope.peers.filter(p => typeof p === 'string' && p && p !== label).map(p => ({ peer_label: p, slug: '*', enabled: 1 })) }
@@ -175,7 +193,8 @@ async function synthBootstrap(scope = null) {
       generatedAt: Date.now(),
       note: 'Fresh install auto-pulls + enables all enabled apps AND downloads all data from this peer on first P2P connect.'
           + (logShare ? ' Carries a LOG MASTER SECRET — treat this file as a credential.' : '')
-          + (trustSecrets.length ? ' Carries TRUST GROUP SECRETS — treat this file as a credential.' : ''),
+          + (trustSecrets.length ? ' Carries TRUST GROUP SECRETS — treat this file as a credential.' : '')
+          + (zipGroup ? ` Carries this zip's own share secret (zip ${zipGroup.zipId}): it shares data with ${label} both ways; revocable on its Apps page.` : ''),
     };
     return { bootstrap, warning: null };
   } catch (e) {
