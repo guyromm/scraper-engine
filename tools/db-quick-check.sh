@@ -24,13 +24,36 @@
 #                    no tree, e.g. free-list or page-count errors, are never ignored).
 #   QC_NOTIFY=always|fail  'fail' = escalate only when the verdict is not ok (for the recurring cron run).
 #   QC_TASK=label    the board task named in the escalation (default '#188').
+#   QC_CAP_S=N       PER-TABLE CAP (#188/2, the maintainer's (a) on 11-29), tables mode only; default 600, 0 = none. Why a cap: one
+#                    quick_check holds the single DB connection for its whole table, so capture stops for that long (11-29:
+#                    a yad2 table ran 22+ min, capture down 26 min). quick_check is ONE SQLite opcode, so neither the
+#                    worker's db:interrupt nor its time ceiling can stop it midway (the progress handler never ticks inside
+#                    it): the only stop is a Chrome restart (pre-authorized, data-safe). So a table is DEFERRED to the
+#                    extra slot (a) up front when its last measured run took more than 80% of the cap, or (b) when it
+#                    passes the cap now: the script then restarts Chrome, waits for the DB and goes on with the next table.
+#   QC_SLOT=weekly|extra  'extra' = the second night slot: checks only the tables listed in .db-quick-check/deferred.txt
+#                    (typically with a longer QC_CAP_S), and removes each one that finishes. A table capped there too is
+#                    reported as NOT checked.
 QC_MODE="${QC_MODE:-tables}"; [[ "$QC_MODE" =~ ^(tables|whole)$ ]] || { echo "bad QC_MODE" >&2; exit 2; }
 QC_IGNORE="${QC_IGNORE:-__corrupt\$}"; QC_NOTIFY="${QC_NOTIFY:-always}"; QC_TASK="${QC_TASK:-#188}"
+QC_CAP_S="${QC_CAP_S:-600}"; [[ "$QC_CAP_S" =~ ^[0-9]+$ ]] || { echo "bad QC_CAP_S" >&2; exit 2; }
+QC_SLOT="${QC_SLOT:-weekly}"; [[ "$QC_SLOT" =~ ^(weekly|extra)$ ]] || { echo "bad QC_SLOT" >&2; exit 2; }
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )/.." && pwd )"; cd "$DIR" || exit 1
 # cron's PATH finds /usr/bin/node (v18, no global WebSocket → db.mjs fails in 1 s; the 11-11 00:00Z run died so).
 # Use nvm's newest node first, as tmux.sh does.
 _nb="$(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1)"; [ -n "$_nb" ] && export PATH="$_nb:$PATH"
 OUT="$DIR/.db-quick-check"; mkdir -p "$OUT"
+DEFER="$OUT/deferred.txt"      # tables waiting for the extra slot, one per line
+DURS="$OUT/durations.tsv"      # table <TAB> seconds of its last finished check <TAB> UTC date
+last_dur() { awk -F'\t' -v t="$1" '$1 == t { d = $2 } END { print d + 0 }' "$DURS" 2>/dev/null; }
+set_dur() { { grep -v -P "^\Q$1\E\t" "$DURS" 2>/dev/null; printf '%s\t%s\t%s\n' "$1" "$2" "$(date -u +%F)"; } > "$DURS.tmp" && mv "$DURS.tmp" "$DURS"; }
+defer_add() { { cat "$DEFER" 2>/dev/null; echo "$1"; } | sort -u > "$DEFER.tmp" && mv "$DEFER.tmp" "$DEFER"; }
+defer_del() { [ -f "$DEFER" ] && { grep -vx -- "$1" "$DEFER" > "$DEFER.tmp"; mv "$DEFER.tmp" "$DEFER"; }; true; }
+# Stop a check that passed the cap: the only way is a Chrome restart (see QC_CAP_S). Then wait up to 5 min for the DB.
+restart_chrome() {
+  ( source ./tmux.sh >/dev/null 2>&1 && stop chrome >/dev/null 2>&1; start chrome >/dev/null 2>&1 )
+  local i; for i in $(seq 1 30); do sleep 10; q "SELECT 1 AS one" | grep -q '"one": 1' && return 0; done; return 1
+}
 LOG="$OUT/$(date -u +%Y%m%dT%H%M%SZ).log"
 # Optional argument: one table name, to check only that table (and its indexes).
 TBL="${1:-}"; [ -n "$TBL" ] && { [[ "$TBL" =~ ^[A-Za-z0-9_]+$ ]] || { echo "bad table name" >&2; exit 2; }; }
@@ -42,31 +65,53 @@ newest() { q "SELECT MAX(ts) AS t FROM r WHERE id > (SELECT MAX(id)-50 FROM r)" 
 # the row to THIS run, so an older result is never mistaken for ours.
 RUN="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 meta() { q "SELECT value FROM _meta WHERE key = 'db_quick_check'" | sed -n 's/.*"value": "\(.*\)".*/\1/p' | sed 's/\\"/"/g'; }
+over_cap() { [ "$QC_CAP_S" -gt 0 ] && [ $(( $(date -u +%s) - $1 )) -ge "$QC_CAP_S" ]; }
+do_cap() {
+  echo "cap $(date -u +%FT%TZ) [$1]: still running after ${QC_CAP_S}s: restarting Chrome to stop it"
+  if restart_chrome; then echo "cap: DB back $(date -u +%FT%TZ)"; else echo "cap: DB NOT back 5 min after the restart"; fi
+  defer_add "$1"
+  echo "result: {\"target\":\"$1\",\"state\":\"capped\",\"after_s\":$QC_CAP_S}"
+}
 # check_one TARGET: one quick_check statement for TARGET ('*' = whole DB, else a table name); prints its "result:" line.
 check_one() {
   local tgt="$1" src="pragma_quick_check" reply res="" i m
   [ "$tgt" != '*' ] && src="pragma_quick_check('$tgt')"
   q "INSERT OR REPLACE INTO _meta(key, value) VALUES ('db_quick_check', json_object('run', '$RUN', 'state', 'running', 'target', '$tgt', 'started', strftime('%Y-%m-%dT%H:%M:%SZ','now')))" >/dev/null
-  # The check itself. Expect 'watchdog: worker response lost' after ~45 s on a long check; that is the relay, not the check.
-  reply=$(q "INSERT OR REPLACE INTO _meta(key, value) SELECT 'db_quick_check', json_object('run', '$RUN', 'state', 'done', 'target', '$tgt', 'started', (SELECT json_extract(value, '\$.started') FROM _meta WHERE key = 'db_quick_check'), 'finished', strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'result', json_group_array(quick_check)) FROM $src")
+  local ts=$(date -u +%s) rf="$OUT/.reply-$RUN"
+  # The check itself, in the background so the cap below can stop it. Expect 'watchdog: worker response lost' after
+  # ~45 s on a long check; that is the relay, not the check.
+  ( q "INSERT OR REPLACE INTO _meta(key, value) SELECT 'db_quick_check', json_object('run', '$RUN', 'state', 'done', 'target', '$tgt', 'started', (SELECT json_extract(value, '\$.started') FROM _meta WHERE key = 'db_quick_check'), 'finished', strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'result', json_group_array(quick_check)) FROM $src" > "$rf" ) &
+  local qpid=$!
+  while kill -0 $qpid 2>/dev/null; do
+    if over_cap "$ts"; then kill $qpid 2>/dev/null; wait $qpid 2>/dev/null; rm -f "$rf"; do_cap "$tgt"; return; fi
+    sleep 5
+  done
+  reply=$(cat "$rf" 2>/dev/null); rm -f "$rf"
   echo "reply $(date -u +%FT%TZ) [$tgt]: $(echo "$reply" | head -c 300)"
   # A real SQLite error in the reply (SQLITE_INTERRUPT from the ceiling, a build without the INSERT-form exemption,
   # a syntax error) means the check ended without writing a row: report it now instead of polling 4 h for nothing.
   if echo "$reply" | grep -q 'SQLITE_'; then res="FAILED [$tgt]: $(echo "$reply" | head -c 300)"; fi
   # Poll until THIS run's row for THIS target says done (up to 4 h, the statement's own ceiling). Polls made while the
   # worker is busy queue behind the check and fail at the relay's 45 s; each is a one-row read.
-  for i in $(seq 1 300); do   # 5 s for the first minute (most tables take seconds), then 60 s: about 4 h in all
+  for i in $(seq 1 490); do   # 5 s for the first minute (most tables take seconds), then 30 s: about 4 h in all
     [ -n "$res" ] && break
+    # The relay drops the reply after ~45 s while the worker goes on checking, so the cap is enforced here too.
+    if over_cap "$ts"; then do_cap "$tgt"; return; fi
     m=$(meta)
     if echo "$m" | grep -q "\"run\":\"$RUN\"" && echo "$m" | grep -q "\"target\":\"$tgt\"" && echo "$m" | grep -q '"state":"done"'; then res="$m"; break; fi
-    if [ "$i" -le 12 ]; then sleep 5; else sleep 60; fi
+    if [ "$i" -le 12 ]; then sleep 5; else sleep 30; fi
   done
   echo "result: ${res:-NONE: no done row for run $RUN target $tgt after the poll limit; last _meta.db_quick_check = $(meta)}"
+  # Remember how long it held the DB (the up-front deferral reads it next week); a finished table leaves the extra list.
+  if [ -n "$res" ] && echo "$res" | grep -q '"state":"done"'; then
+    local held=$(( $(date -u +%s) - ts )); echo "held [$tgt]: ${held}s"; set_dur "$tgt" "$held"; defer_del "$tgt"
+  fi
 }
 {
   before=$(newest); t0=$(date -u +%s)
   if [ -n "$TBL" ]; then targets="$TBL"
   elif [ "$QC_MODE" = whole ]; then targets='*'
+  elif [ "$QC_SLOT" = extra ]; then targets=$(grep -E '^[A-Za-z0-9_]+$' "$DEFER" 2>/dev/null | sort -u)
   else
     # Every b-tree table (rootpage > 0: not views, not virtual tables), minus the ignored ones. sqlite_ internal
     # tables are checked too (sqlite_sequence, sqlite_stat1).
@@ -75,9 +120,17 @@ check_one() {
     skipped=$(q "SELECT name FROM sqlite_master WHERE type = 'table' AND rootpage > 0 ORDER BY name" \
       | sed -n 's/.*"name": "\(.*\)".*/\1/p' | grep -E "$QC_IGNORE" | tr '\n' ' ')
   fi
-  echo "start $(date -u +%FT%TZ) run=$RUN mode=${TBL:+table:}${TBL:-$QC_MODE} targets=$(echo $targets | wc -w) skipped=[${skipped:-}] newest_r_before=$before"
-  [ -z "$targets" ] && echo "result: NONE: no tables to check (sqlite_master read failed?)"
-  for t in $targets; do check_one "$t"; done
+  echo "start $(date -u +%FT%TZ) run=$RUN slot=$QC_SLOT cap_s=$QC_CAP_S mode=${TBL:+table:}${TBL:-$QC_MODE} targets=$(echo $targets | wc -w) skipped=[${skipped:-}] newest_r_before=$before"
+  [ -z "$targets" ] && [ "$QC_SLOT" = weekly ] && echo "result: NONE: no tables to check (sqlite_master read failed?)"
+  [ -z "$targets" ] && [ "$QC_SLOT" = extra ] && echo "extra slot: nothing deferred"
+  for t in $targets; do
+    # Up-front deferral (weekly, tables mode): a table whose last check took > 80% of the cap goes to the extra slot.
+    if [ -z "$TBL" ] && [ "$QC_MODE" = tables ] && [ "$QC_SLOT" = weekly ] && [ "$QC_CAP_S" -gt 0 ] \
+       && [ $(( $(last_dur "$t") * 10 )) -gt $(( QC_CAP_S * 8 )) ]; then
+      defer_add "$t"; echo "result: {\"target\":\"$t\",\"state\":\"deferred\",\"last_s\":$(last_dur "$t")}"; continue
+    fi
+    check_one "$t"
+  done
   t1=$(date -u +%s)
   echo "end   $(date -u +%FT%TZ) duration_s=$((t1-t0)) (to the last result read-back)"
   sleep 60; after=$(newest)
@@ -88,7 +141,7 @@ dur=$(sed -n 's/.* duration_s=\([0-9]*\).*/\1/p' "$LOG")
 # error is in a QC_IGNORE table, every checked target finished, and a whole-DB run did not hit the error cap.
 ROOTS="$OUT/.roots-$RUN.json"
 q "SELECT rootpage, CASE WHEN type = 'index' THEN tbl_name ELSE name END AS t FROM sqlite_master WHERE rootpage > 0" > "$ROOTS"
-summary=$(node tools/quick-check-verdict.mjs "$LOG" "$ROOTS" "$QC_IGNORE" 2>&1); rc=$?
+summary=$(node tools/quick-check-verdict.mjs "$LOG" "$ROOTS" "$QC_IGNORE" "$QC_SLOT" 2>&1); rc=$?
 rm -f "$ROOTS"
 echo "verdict: $summary" >> "$LOG"
 [ "$QC_NOTIFY" = fail ] && [ $rc -eq 0 ] && exit 0
