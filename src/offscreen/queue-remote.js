@@ -7,7 +7,7 @@
 // the same transaction that advances the cursor, so a pulled item is either stored with the new cursor or neither
 // happened (and the remote, which already marked it taken, simply never re-serves it: at worst an item is lost, never
 // doubled). Senders claim only 'queued' rows and set 'working' before acting; this module turns a row left 'working'
-// for over an hour into done/failed 'interrupted' and never retries it.
+// for over an hour into done/uncertain 'interrupted' and never retries it.
 //
 // Failure is LOUD: status per remote in _meta 'queue_remote_status:<id>' and app_log events queue.pull_failed /
 // queue.report_failed. Runs in the OFFSCREEN document (fetch + DB), driven by the SW's 'queue-remotes' alarm.
@@ -123,18 +123,22 @@ async function pull(remote) {
 }
 
 async function sweepInterrupted(remote) {
-  await exec(`UPDATE queue_item SET status = 'done', outcome = 'failed', reason = 'interrupted (left working, not retried)',
+  // UNCERTAIN, NOT FAILED (2026-11-29, the DM remote, #5370): a row left 'working' may have been sent before the interruption, and
+  // a remote may re-queue a 'failed' item, which would risk a second message.
+  await exec(`UPDATE queue_item SET status = 'done', outcome = 'uncertain', reason = 'unverified: interrupted (left working, not retried)',
                 done_at = CURRENT_TIMESTAMP
               WHERE remote_id = ? AND status = 'working' AND attempted_at < datetime('now', ?)`, [remote.id, `-${WORKING_STALE_MIN} minutes`]);
 }
 
 async function report(remote) {
   if (!remote.report_url) return { reported: 0 };
-  const rows = await q(`SELECT item_id, outcome, reason, done_at FROM queue_item
+  const rows = await q(`SELECT item_id, outcome, reason, done_at, message_id, thread_id FROM queue_item
                          WHERE remote_id = ? AND status = 'done' AND reported_at IS NULL ORDER BY seq LIMIT ${REPORT_BATCH}`, [remote.id]);
   if (!rows.length) return { reported: 0 };
   const items = rows.map((r) => ({ id: r.item_id, outcome: r.outcome || 'failed', reason: r.reason || undefined,
-    at: r.done_at ? new Date(r.done_at.replace(' ', 'T') + 'Z').toISOString() : undefined }));
+    at: r.done_at ? new Date(r.done_at.replace(' ', 'T') + 'Z').toISOString() : undefined,
+    // the platform's ids (the remote's contract: message_id required for 'sent', thread_id optional); omitted when unknown
+    message_id: r.message_id ? String(r.message_id) : undefined, thread_id: r.thread_id ? String(r.thread_id) : undefined }));
   const res = await postJson(remote, remote.report_url, { _items: items });
   const rejected = new Map((Array.isArray(res?.rejected) ? res.rejected : []).map((x) => [String(x.id), String(x.why || '')]));
   const ok = rows.filter((r) => !rejected.has(r.item_id));
