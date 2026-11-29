@@ -7,12 +7,19 @@
   let loading = $state(false);
   let error = $state('');
   let tooltip = $state(null);
+  let pendingTimer = null;
+  const PENDING_RETRY_MS = 15000;
 
   async function fetchData() {
     if (!seedId) return;
     try {
       const result = await seedHistogram(seedId, 30);
       if (result?.error) throw new Error(result.error);
+      // Still being computed in the worker, nothing cached yet: keep "loading..." and ask again soon.
+      if (result?.pending && !result.buckets?.length) {
+        if (!data) { clearTimeout(pendingTimer); pendingTimer = setTimeout(fetchData, PENDING_RETRY_MS); }
+        return;
+      }
       // Double-buffer: only swap on success
       data = result;
       error = '';
@@ -34,6 +41,7 @@
     }
     return () => {
       if (refreshTimer) clearInterval(refreshTimer);
+      clearTimeout(pendingTimer);
     };
   });
 

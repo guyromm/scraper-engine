@@ -2048,6 +2048,7 @@ const HISTOGRAM_STALE_OK_MIN = 360;   // serve a cached chart up to 6 h old with
 const HISTOGRAM_CHUNK_MIN = 500, HISTOGRAM_CHUNK_MAX = 100000, HISTOGRAM_CHUNK_START = 2000;  // rowid window bounds
 const HISTOGRAM_TARGET_MS = 300;      // aimed-for time per chunk statement
 const HISTOGRAM_PAUSE_MS = 50;        // time off the lock between chunks, so queued capture writes run
+const HISTOGRAM_WAIT_MS = 20000;      // longest a caller waits; a longer first compute answers `pending` and finishes in the background
 
 // Run `fn(a, b)` over [lo..hi] in rowid windows sized to take ~HISTOGRAM_TARGET_MS each, pausing between them.
 async function histogramChunks(lo, hi, pause, fn) {
@@ -2066,7 +2067,6 @@ async function histogramChunks(lo, hi, pause, fn) {
 
 export async function seedHistogram(db, id, numBuckets = 30, yieldLock = null) {
   const seed = await seedGet(db, id);
-  const { imported_at_cutoff: cutoff, time_from: tFrom, time_to: tTo } = seed;
   // p2p_seeds.table_name may be a legacy UNprefixed name (e.g. for seeds created
   // before the yad2_ prefix migration). Resolve it to the live prefixed table BEFORE
   // any query/cache/version use.
@@ -2091,9 +2091,29 @@ export async function seedHistogram(db, id, numBuckets = 30, yieldLock = null) {
   } catch { /* cache table absent on an un-migrated DB → compute live */ }
 
   const key = id + ':' + numBuckets;
-  if (_histInFlight.size) return stale ? { ...stale, pending: true } : { buckets: [], seedTotal: 0, localTotal: 0, pending: true };
+  const pendingResult = () => (stale ? { ...stale, pending: true } : { buckets: [], seedTotal: 0, localTotal: 0, pending: true });
+  if (_histInFlight.size) return pendingResult();
   _histInFlight.add(key);
+  // A first chart over a 1-2M-row seed takes minutes (chunked, the lock released between chunks), longer than a caller
+  // can hold a request open (the web relay gives up at 180 s: "snap:seed-histogram: timeout"). After HISTOGRAM_WAIT_MS
+  // the caller gets `pending`; the compute goes on, writes seed_histogram_cache, and the caller's next poll reads it.
+  const run = computeSeedHistogram(db, id, numBuckets, seed, table, observedAt, prov, pause, tableVersion)
+    .catch((e) => { console.warn(`[seed-histogram] seed ${id}: ${e.message}`); throw e; })
+    .finally(() => _histInFlight.delete(key));
+  let timer;
+  const wait = new Promise((res) => { timer = setTimeout(() => res(null), HISTOGRAM_WAIT_MS); });
+  run.catch(() => {});   // a background failure after the caller left must not be an unhandled rejection
   try {
+    const r = await Promise.race([run, wait]);
+    return r ?? pendingResult();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function computeSeedHistogram(db, id, numBuckets, seed, table, observedAt, prov, pause, tableVersion) {
+  const { imported_at_cutoff: cutoff, time_from: tFrom, time_to: tTo } = seed;
+  {
     // rowid bounds (cheap), then CHUNKED passes over [lo..hi] with the lock released between chunks.
     // A seed holds only rowids range_lo (NULL = 1) .. max_rowid, so its chart scans that window, not the table.
     // Two scalar subqueries, not MIN(rowid), MAX(rowid) in one SELECT: SQLite's min/max shortcut applies only to a lone
@@ -2184,8 +2204,6 @@ export async function seedHistogram(db, id, numBuckets = 30, yieldLock = null) {
     const result = { buckets, seedTotal, localTotal: localTotal + peerTotal + manualTotal, scrapedTotal: localTotal, peerTotal, manualTotal, rangeStart, rangeEnd: rangeEndIso };
     await writeHistogramCache(db, id, numBuckets, tableVersion, result);
     return result;
-  } finally {
-    _histInFlight.delete(key);
   }
 }
 
