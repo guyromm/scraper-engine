@@ -34,6 +34,8 @@ export const RANGE_DEFAULTS = Object.freeze({
   maxTailStaleMs: 6 * 60 * 60 * 1000,  // R1b: ... or once the tail is this old with >= minRows new rows. Rows past the
                                        // tail are in NO seed: on a slow table 25% growth took 15h+, and a consumer
                                        // pulling the producer saw a 9h-old cut (#35: Vaturi's backfill missing).
+                                       // Only without a live delta pair: with one, the delta carries those rows and
+                                       // the tail folds it in by size (deltaFoldRows).
   // DELTA SEGMENT (board #20 option B, 2026-11-12). Between tail re-cuts the rows past the tail are in no seed, for up
   // to maxTailStaleMs (4-12 h p95 dev-b->dev-a). A small open DELTA pair over [tailHi+1..maxRowid] is cut once that
   // many rows are past the newest cut and it is this old, so new rows reach peers within ~deltaIntervalMs + one pull.
@@ -47,6 +49,34 @@ export const RANGE_DEFAULTS = Object.freeze({
 });
 
 const FLAVORS = ['ids', 'data'];
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * DELTA FOLD BY SIZE (#20, 2026-11-28). While a delta pair is live, the base seed (a chunked table's tail, or a legacy
+ * table's whole seed) is re-cut, folding the delta in, once the delta has this many rows, instead of every 6 h by age.
+ * The 6 h rules (R1b, the legacy RESEED_MAX_STALE_MS) re-cut whole tails and tables about 4 times a day on both hosts
+ * (dev-b streamed 59.5 GB raw/day in 44 such seeds, 11-28). Cost per day, in rows streamed: the base re-cuts
+ * G/F x T plus the delta re-cuts, n a day of ~F/2 rows each (G = rows/day, T = base rows, F = delta rows at the fold,
+ * n = delta cuts/day). F = sqrt(2 G T / n) minimizes it. Equivalently the fold is due once delta rows x hours since the
+ * base cut >= T (with n = 48): a 1M-row tail growing 110k/day folds every ~15 h instead of every 6 h.
+ * G is estimated from rowsSince over ageMs, the delta's rows since the base cut.
+ */
+export function deltaFoldRows(rowsSince, ageMs, baseRows, cfg = RANGE_DEFAULTS) {
+  const C = { ...RANGE_DEFAULTS, ...(cfg || {}) };
+  const perDay = Math.max(0, Number(rowsSince) || 0) * DAY_MS / Math.max(Number(ageMs) || 0, C.deltaIntervalMs);
+  const cutsPerDay = DAY_MS / C.deltaIntervalMs;
+  return Math.max(C.minRows, Math.ceil(Math.sqrt(2 * perDay * Math.max(0, Number(baseRows) || 0) / cutsPerDay)));
+}
+
+/**
+ * Does a live delta pair still carry the new rows? Yes while nothing is past it, or while it is younger than
+ * maxTailStaleMs. A delta that stopped re-cutting (failing builds) gives the 6 h age rules back, so rows never sit in
+ * no seed for longer than they did before the delta existed.
+ */
+export function deltaCarriesNewRows(deltaHi, deltaCutMs, maxRowid, nowMs, cfg = RANGE_DEFAULTS) {
+  const C = { ...RANGE_DEFAULTS, ...(cfg || {}) };
+  return Number(maxRowid) - Number(deltaHi) < C.deltaMinRows || nowMs - (Number(deltaCutMs) || 0) < C.maxTailStaleMs;
+}
 
 // D3: rows per range from the table's bytes/row, clamped. bytes/row comes from the full data seed.
 export function rangeRowsFor(byteSize, rowCount, cfg = RANGE_DEFAULTS) {
@@ -188,7 +218,13 @@ export function planTableRanges(p) {
   // re-cut every ~6 h (R1b) while dev-b needed longer than that to pull it: 6 restarts in 17 h, never completed. While a
   // peer holds wires on the tail, defer the re-cut, up to maxBusyDeferMs, so a stuck peer cannot freeze the tail forever.
   const busy = p.busy && (p.busy.has(tIds.id) || p.busy.has(tData.id));
-  const tailDue = (growth >= need && ageMs >= C.minIntervalMs) || (growth >= C.minRows && ageMs >= C.maxTailStaleMs);
+  const dPairOk = dIds && dData && hi(dIds) === hi(dData);
+  const deltaLive = dPairOk && deltaCarriesNewRows(hi(dData),
+    Math.max(Number(dIds.created_ms) || 0, Number(dData.created_ms) || 0), maxRowid, nowMs, C);
+  // R1b by age only without a live delta; with one, fold by the delta's size (deltaFoldRows).
+  const tailDue = (growth >= need && ageMs >= C.minIntervalMs)
+    || (deltaLive ? ageMs >= C.minIntervalMs && growth >= deltaFoldRows(growth, ageMs, tRows, C)
+                  : growth >= C.minRows && ageMs >= C.maxTailStaleMs);
   if (tailDue && !(busy && ageMs < C.maxBusyDeferMs)) {
     // R1: the tail re-cuts on its OWN growth — cost O(tail), never O(table). The delta's rows are in the new tail.
     actions.push({ op: 'retire', seedId: tIds.id, why: 'tail re-cut' }, { op: 'retire', seedId: tData.id, why: 'tail re-cut' });
@@ -199,7 +235,6 @@ export function planTableRanges(p) {
   if (tailDue) notes.push(`tail #${tData.id} re-cut deferred: a peer is downloading it`);
 
   // ---- DELTA (#20) — keeps working while a busy tail's re-cut is deferred, which is when it matters most ----
-  const dPairOk = dIds && dData && hi(dIds) === hi(dData);
   if (!dPairOk && (deltaOf.ids || deltaOf.data)) { retireDelta('delta pair inconsistent'); dIds = dData = undefined; }
   const cutHi = dPairOk ? hi(dData) : tHi;
   const cutMs = dPairOk ? Math.max(Number(dIds.created_ms) || 0, Number(dData.created_ms) || 0) : nowMs - ageMs;

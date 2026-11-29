@@ -2036,9 +2036,33 @@ async function getSnapshotTableVersion(db, table) {
 // histogram took longer than the 45 s query ceiling, was interrupted before it could cache, and every poll queued
 // another full scan: ~100 queued scans held the single connection 20:00-20:21Z (capture dead ~20 min). Now one
 // computation per seed at a time; polls meanwhile get the last cached result (any age) or a pending marker.
+// ONE AT A TIME ACROSS ALL SEEDS (2026-11-28): one computation PER SEED still let a Snapshots page showing many
+// seeds start them all at once. Each re-queued for the lock after every chunk, so a capture write waited behind
+// one chunk of EVERY running histogram: 116 requests in 15 min, DB unanswered 15:46-16:14Z on dev-b. Now only
+// one histogram computes at a time; every other poll gets its cached chart or a pending marker.
+// ADAPTIVE CHUNKS (same day): a fixed 100k-rowid window of a wide table (fb_profile_timeline_posts_snapshot,
+// ~10 KB a row) read ~1 GB, about 10 s per statement with the lock held. The window now adapts so each
+// statement takes about HISTOGRAM_TARGET_MS, and the lock is released for HISTOGRAM_PAUSE_MS between chunks.
 const _histInFlight = new Set();
 const HISTOGRAM_STALE_OK_MIN = 360;   // serve a cached chart up to 6 h old without recomputing
-const HISTOGRAM_CHUNK_ROWS = 100000;  // rowid window per chunk; the DB lock is released between chunks
+const HISTOGRAM_CHUNK_MIN = 500, HISTOGRAM_CHUNK_MAX = 100000, HISTOGRAM_CHUNK_START = 2000;  // rowid window bounds
+const HISTOGRAM_TARGET_MS = 300;      // aimed-for time per chunk statement
+const HISTOGRAM_PAUSE_MS = 50;        // time off the lock between chunks, so queued capture writes run
+
+// Run `fn(a, b)` over [lo..hi] in rowid windows sized to take ~HISTOGRAM_TARGET_MS each, pausing between them.
+async function histogramChunks(lo, hi, pause, fn) {
+  let size = HISTOGRAM_CHUNK_START;
+  for (let a = lo; a <= hi; ) {
+    const b = Math.min(hi, a + size - 1);
+    const t0 = Date.now();
+    await fn(a, b);
+    const ms = Date.now() - t0;
+    a = b + 1;
+    const f = ms > 0 ? Math.min(4, HISTOGRAM_TARGET_MS / ms) : 4;
+    size = Math.max(HISTOGRAM_CHUNK_MIN, Math.min(HISTOGRAM_CHUNK_MAX, Math.round(size * f)));
+    await pause(HISTOGRAM_PAUSE_MS);
+  }
+}
 
 export async function seedHistogram(db, id, numBuckets = 30, yieldLock = null) {
   const seed = await seedGet(db, id);
@@ -2067,13 +2091,16 @@ export async function seedHistogram(db, id, numBuckets = 30, yieldLock = null) {
   } catch { /* cache table absent on an un-migrated DB → compute live */ }
 
   const key = id + ':' + numBuckets;
-  if (_histInFlight.has(key)) return stale ? { ...stale, pending: true } : { buckets: [], seedTotal: 0, localTotal: 0, pending: true };
+  if (_histInFlight.size) return stale ? { ...stale, pending: true } : { buckets: [], seedTotal: 0, localTotal: 0, pending: true };
   _histInFlight.add(key);
   try {
     // rowid bounds (cheap), then CHUNKED passes over [lo..hi] with the lock released between chunks.
+    // A seed holds only rowids range_lo (NULL = 1) .. max_rowid, so its chart scans that window, not the table.
     const rb = await db.query(`SELECT MIN(rowid) AS lo, MAX(rowid) AS hi FROM "${table}"`);
-    const lo = Number(rb.rows[0]?.lo), hi = Number(rb.rows[0]?.hi);
-    if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
+    let lo = Number(rb.rows[0]?.lo), hi = Number(rb.rows[0]?.hi);
+    if (seed.range_lo != null && Number(seed.range_lo) > lo) lo = Number(seed.range_lo);
+    if (seed.max_rowid != null && Number(seed.max_rowid) < hi) hi = Number(seed.max_rowid);
+    if (rb.rows[0]?.lo == null || !Number.isFinite(lo) || !Number.isFinite(hi) || lo > hi) {
       const empty = { buckets: [], seedTotal: 0, localTotal: 0 };
       await writeHistogramCache(db, id, numBuckets, tableVersion, empty);
       return empty;
@@ -2093,15 +2120,14 @@ export async function seedHistogram(db, id, numBuckets = 30, yieldLock = null) {
       const r = await db.query(`SELECT unixepoch(?) AS s, unixepoch(?) AS e`, [tFrom, tTo]);
       startEpoch = r.rows[0].s; endEpoch = r.rows[0].e; rangeStart = tFrom; rangeEnd = tTo;
     } else {
-      for (let a = lo; a <= hi; a += HISTOGRAM_CHUNK_ROWS) {
+      await histogramChunks(lo, hi, pause, async (a, b) => {
         const r = await db.query(
           `SELECT MIN(${qcol(observedAt)}) AS mn, MAX(${qcol(observedAt)}) AS mx FROM "${table}" WHERE rowid BETWEEN ? AND ?`,
-          [a, a + HISTOGRAM_CHUNK_ROWS - 1]);
+          [a, b]);
         const { mn, mx } = r.rows[0] || {};
         if (mn && (!rangeStart || mn < rangeStart)) rangeStart = mn;
         if (mx && (!rangeEnd || mx > rangeEnd)) rangeEnd = mx;
-        await pause();
-      }
+      });
       if (tFrom) rangeStart = tFrom;
       if (tTo) rangeEnd = tTo;
       if (!rangeStart || !rangeEnd) {
@@ -2127,8 +2153,8 @@ export async function seedHistogram(db, id, numBuckets = 30, yieldLock = null) {
       GROUP BY b, src`;
     const seedMap = new Map();
     const localBySource = new Map();
-    for (let a = lo; a <= hi; a += HISTOGRAM_CHUNK_ROWS) {
-      const params = [...(prov ? [cutoff] : []), a, a + HISTOGRAM_CHUNK_ROWS - 1, ...timeParams];
+    await histogramChunks(lo, hi, pause, async (a, b) => {
+      const params = [...(prov ? [cutoff] : []), a, b, ...timeParams];
       const res = await db.query(histSql, params);
       for (const r of res.rows) {
         seedMap.set(r.b, (seedMap.get(r.b) || 0) + Number(r.seed_cnt || 0));
@@ -2138,8 +2164,7 @@ export async function seedHistogram(db, id, numBuckets = 30, yieldLock = null) {
         else if (r.src === 'manual') entry.manual += Number(r.cnt);
         else entry.local += Number(r.cnt);
       }
-      await pause();
-    }
+    });
 
     const bucketWidth = (adjustedEnd - startEpoch) / numBuckets;
     const buckets = [];

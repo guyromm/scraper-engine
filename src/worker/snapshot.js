@@ -807,7 +807,10 @@ async function refreshMaterialized(db, cfg, log) {
         }
         await db.query(`CREATE TEMP TABLE IF NOT EXISTS _mat_scope (k TEXT PRIMARY KEY)`);
         await db.query(`DELETE FROM temp._mat_scope`);
-        await db.query(`INSERT OR IGNORE INTO temp._mat_scope (k) SELECT DISTINCT "${inc.sourceKey}" FROM "${inc.source}" WHERE rowid > ? AND "${inc.sourceKey}" IS NOT NULL`, [wm]);
+        // NOT INDEXED: with an index on the key, SQLite answers DISTINCT by walking that whole index and filtering
+        // on rowid (ig_profile_posts_snapshot_page_idx: ~21 s per run for 6 keys). Without it, it reads only the
+        // rowid range past the watermark.
+        await db.query(`INSERT OR IGNORE INTO temp._mat_scope (k) SELECT DISTINCT "${inc.sourceKey}" FROM "${inc.source}" NOT INDEXED WHERE rowid > ? AND "${inc.sourceKey}" IS NOT NULL`, [wm]);
         scoped = true;
       }
     }

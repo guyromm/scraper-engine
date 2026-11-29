@@ -21,7 +21,7 @@ zstdReady().catch((err) => console.error('[p2p] zstd codec init failed', err));
 import { StreamDecoder } from '../shared/zstd-frames.js';
 import { createVirtualTorrent, createPreloadedStore, createFileStore, createOnDemandStore, SNAPSHOT_TABLES, setSnapshotTables, WT_TRACKERS, regenerateFrame, sha1Hex } from '../shared/virtual-torrent.js';
 import { selectRangeDownloads, rangeDiff, tableDiff, RANGE_DL_DEFAULTS, INGEST_RULE_VER, analysisStaleForRule2, verdictStaleForRule2 } from '../shared/range-download.js';
-import { planTableRanges, isDeltaSeed, isLegacyDelta, planLegacyDelta } from '../shared/seed-ranges.js';
+import { planTableRanges, isDeltaSeed, isLegacyDelta, planLegacyDelta, deltaFoldRows, deltaCarriesNewRows } from '../shared/seed-ranges.js';
 
 // TURN relay for peers that can't establish direct ICE (e.g. same-LAN mDNS
 // obfuscation, symmetric NAT).
@@ -4898,11 +4898,24 @@ const RESEED_CHEAP_BYTES = 1e9;
 // 36.9M rows after the 10-23 growth) needed 1.84M new rows to re-cut while it grows ~150k/day: 1M likers sat unoffered
 // for 7 days, and fb_comments (1.4 GB) for 10. A day-old seed of any size re-cuts on minRows growth: one table stream a day.
 const RESEED_MAX_STALE_BIG_MS = 24 * 60 * 60 * 1000;
-function reseedThreshold(seed, dataBytes = Infinity) {
-  const prop = Math.max(autoReseedConfig.minRows, Math.ceil((Number(seed.row_count) || 0) * RESEED_GROWTH_FRACTION));
+// FOLD BY SIZE WHILE A DELTA PAIR IS LIVE (#20, 2026-11-28). The age caps exist because rows past the whole seed were in
+// no seed. Since #20/6 the legacy delta pair carries them, so with a live one the whole seed re-cuts when the delta
+// reaches deltaFoldRows, not every 6 h / 24 h by age (dev-b re-cut riding, motorcycles, scooters, ... ~4x a day).
+// A delta that stopped re-cutting gives the age caps back (deltaCarriesNewRows).
+function legacyDeltaCarries(tableSeeds, maxRowid) {
+  const live = (tableSeeds || []).filter((s) => !s.retired_at);
+  const ds = live.filter((s) => isLegacyDelta(s, live));
+  const di = ds.find((s) => s.flavor === 'ids'), dd = ds.find((s) => s.flavor === 'data');
+  if (!di || !dd || Number(di.max_rowid) !== Number(dd.max_rowid)) return false;
+  return deltaCarriesNewRows(dd.max_rowid, Math.max(dbUtcMs(di.created_at) || 0, dbUtcMs(dd.created_at) || 0), maxRowid, Date.now());
+}
+function reseedDue(seed, newRows, dataBytes = Infinity, tableSeeds = [], maxRowid = 0) {
+  const minRows = autoReseedConfig.minRows;
+  if (newRows >= Math.max(minRows, Math.ceil((Number(seed.row_count) || 0) * RESEED_GROWTH_FRACTION))) return true;
+  const ageMs = Date.now() - dbUtcMs(seed.created_at);
+  if (legacyDeltaCarries(tableSeeds, maxRowid)) return newRows >= deltaFoldRows(newRows, ageMs, seed.row_count, { minRows });
   const cap = Number(dataBytes) < RESEED_CHEAP_BYTES ? RESEED_MAX_STALE_MS : RESEED_MAX_STALE_BIG_MS;
-  if (Date.now() - dbUtcMs(seed.created_at) >= cap) return autoReseedConfig.minRows;
-  return prop;
+  return ageMs >= cap && newRows >= minRows;
 }
 
 // ---- CHUNKED ROWID-RANGE SEEDS (docs/P2P-RANGE-SEEDS.md, board task #12) ----
@@ -5177,9 +5190,10 @@ async function autoReseedCheckInner() {
       // (The old COUNT(*) WHERE imported_at > cutoff took 10-54 s per big table and is why this was off.)
       if (seed.max_rowid == null) continue;   // pinned on its first serve (seedGet); check next tick
       const maxResult = await _queryWorker(`SELECT MAX(rowid) AS m FROM "${seed.table_name}"`, []);
-      const newRows = (maxResult?.rows?.[0]?.m || 0) - seed.max_rowid;
+      const tableMax = maxResult?.rows?.[0]?.m || 0;
+      const newRows = tableMax - seed.max_rowid;
       const dataSeed = latestSeed.get(`${seed.table_name}:data`);
-      if (newRows < reseedThreshold(seed, dataSeed?.byte_size ?? Infinity)) continue;
+      if (!reseedDue(seed, newRows, dataSeed?.byte_size ?? Infinity, byTable.get(seed.table_name), tableMax)) continue;
       // NEVER RETIRE A SEED STILL BUILDING (2026-10-16): seed #142 (2M rows) was retired at 89% of its stream; the
       // stream ran on for a dead seed and the replacement re-streamed the whole table (~8 GB of writes per cycle).
       if (_activating.has(seed.id)) continue;
@@ -5382,7 +5396,8 @@ async function autoCreateSeedsInner() {
               && Date.now() - dbUtcMs(ex.created_at) >= autoReseedConfig.minIntervalMs) {
             const mx = await _queryWorker(`SELECT MAX(rowid) AS m FROM "${table}"`, []);
             const exData = (existingByTable.get(table) || []).find(s => s.flavor === 'data' && !s.time_from && !s.time_to && s.range_lo == null);
-            stale = ((mx?.rows?.[0]?.m || 0) - ex.max_rowid) >= reseedThreshold(ex, exData?.byte_size ?? Infinity);
+            const tableMax = mx?.rows?.[0]?.m || 0;
+            stale = reseedDue(ex, tableMax - ex.max_rowid, exData?.byte_size ?? Infinity, existingByTable.get(table), tableMax);
           }
           if (!stale) {
             logMsg(`  ↑ ${shortTable(table)}.${flavor}: seed #${ex.id} already exists`);

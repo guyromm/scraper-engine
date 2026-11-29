@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // test-seed-ranges.mjs — unit tests for src/shared/seed-ranges.js (the pure range-seed planner, board task #12).
 // No browser, no DB:  node tools/test-seed-ranges.mjs   (exit 1 on any failure)
-import { planTableRanges as _plan, rangeRowsFor, RANGE_DEFAULTS, isDeltaSeed, isLegacyDelta, planLegacyDelta } from '../src/shared/seed-ranges.js';
+import { planTableRanges as _plan, rangeRowsFor, RANGE_DEFAULTS, isDeltaSeed, isLegacyDelta, planLegacyDelta, deltaFoldRows, deltaCarriesNewRows } from '../src/shared/seed-ranges.js';
 // Chunking is OFF by default in the engine until CL-5..9 ship; these tests exercise it with the 2 GB threshold.
 const planTableRanges = (p) => _plan({ ...p, cfg: { chunkMinBytes: 2e9, ...(p.cfg || {}) } });
 
@@ -355,6 +355,60 @@ ok(planTableRanges({ maxRowid: 10, nowMs: 0, activating: new Set([1]),
     if (covered >= mx - 15 * 14) lastFull = t; else worst = Math.max(worst, t - lastFull);   // within deltaMinRows
   }
   ok(worst <= 35 * M, `legacy day: rows past deltaMinRows wait at most ~35 min (worst ${worst / M} min)`);
+}
+
+// 15. DELTA FOLD BY SIZE (#20, 11-28): with a live delta the tail re-cuts on the delta's size, not every 6 h (R1b).
+{
+  const M = 60_000;
+  // fold rows = sqrt(2 G T / 48), G per day estimated over the age: due once rows x hours >= T
+  ok(deltaFoldRows(10_000, 10 * H, 100_000) === 10_000, 'fold: 10k rows over 10 h on a 100k tail -> 10k (rows x h = T)');
+  ok(deltaFoldRows(10, 10 * H, 100_000) === RANGE_DEFAULTS.minRows, 'fold: never below minRows');
+  ok(deltaFoldRows(5, 1, 100_000) >= RANGE_DEFAULTS.minRows, 'fold: age below deltaIntervalMs does not blow up the rate');
+  ok(deltaCarriesNewRows(500, 0, 500, 10 * H) && deltaCarriesNewRows(500, 9 * H, 900, 10 * H) && !deltaCarriesNewRows(500, 0, 900, 7 * H),
+     'carries: nothing past it, or younger than maxTailStaleMs');
+  const base = () => makeState([
+    { id: 1, flavor: 'data', range_lo: 1, max_rowid: 2_000_000, range_closed: 1, byte_size: 1e9, row_count: 2e6 },
+    { id: 2, flavor: 'ids', range_lo: 1, max_rowid: 2_000_000, range_closed: 1 },
+    { id: 3, flavor: 'data', range_lo: 2_000_001, max_rowid: 2_100_000, range_closed: 0, created_ms: 0 },
+    { id: 4, flavor: 'ids', range_lo: 2_000_001, max_rowid: 2_100_000, range_closed: 0, created_ms: 0 },
+    { id: 5, flavor: 'data', range_lo: 2_100_001, max_rowid: 2_105_000, range_closed: 0, created_ms: 6.5 * H },
+    { id: 6, flavor: 'ids', range_lo: 2_100_001, max_rowid: 2_105_000, range_closed: 0, created_ms: 6.5 * H },
+  ]);
+  const tailCut = (r) => r.actions.some((a) => a.op === 'create' && !a.delta && a.lo === 2_000_001);
+  let st = base();
+  let r = planTableRanges({ maxRowid: 2_105_000, rangeRows: 2_000_000, nowMs: 7 * H, live: live(st) });
+  ok(!tailCut(r) && !r.actions.some((a) => a.op === 'retire'), 'fold: live delta, 5k rows x 7 h < 100k tail -> no R1b re-cut at 6 h');
+  r = planTableRanges({ maxRowid: 2_105_100, rangeRows: 2_000_000, nowMs: 7 * H, live: live(st) });
+  ok(!tailCut(r) && r.actions.filter((a) => a.op === 'create' && a.delta).length === 2, '... the delta re-cuts instead (O(rows since the tail))');
+  r = planTableRanges({ maxRowid: 2_115_000, rangeRows: 2_000_000, nowMs: 7 * H, live: live(st) });
+  ok(tailCut(r) && r.actions.filter((a) => a.op === 'retire').length === 4, 'fold: 15k rows x 7 h >= 100k -> tail re-cut folds the delta');
+  apply(st, r.actions, 7 * H); checkInvariants(st, 2_115_000, 'fold');
+  st = base();
+  r = planTableRanges({ maxRowid: 2_115_000, rangeRows: 2_000_000, nowMs: 7 * H, live: live(st), busy: new Set([3]) });
+  ok(!tailCut(r), 'fold: a tail a peer is downloading is still deferred');
+  // a stale delta (stopped re-cutting) gives R1b back
+  st = base(); for (const s of live(st)) if (s.id >= 5) s.created_ms = 0;
+  r = planTableRanges({ maxRowid: 2_106_000, rangeRows: 2_000_000, nowMs: 7 * H, live: live(st) });
+  ok(tailCut(r), 'fold: a delta older than maxTailStaleMs with rows past it -> R1b as before');
+  // a day of realestate-like growth (1.04M-row tail, ~110k rows/day), planned every 5 min
+  st = makeState([
+    { id: 1, flavor: 'data', range_lo: 1, max_rowid: 2_000_000, range_closed: 1, byte_size: 1e9, row_count: 2e6 },
+    { id: 2, flavor: 'ids', range_lo: 1, max_rowid: 2_000_000, range_closed: 1 },
+    { id: 3, flavor: 'data', range_lo: 2_000_001, max_rowid: 3_040_000, range_closed: 0, created_ms: 0 },
+    { id: 4, flavor: 'ids', range_lo: 2_000_001, max_rowid: 3_040_000, range_closed: 0, created_ms: 0 },
+  ]);
+  let mx = 3_040_000, tailCuts = 0, worst = 0, lastCovered = 0, streamed = 0;
+  for (let t = 5 * M; t <= 24 * H; t += 5 * M) {
+    mx += 382;
+    r = planTableRanges({ maxRowid: mx, rangeRows: 2_000_000, nowMs: t, live: live(st) });
+    for (const a of r.actions) if (a.op === 'create' && a.flavor === 'data') { streamed += a.hi - a.lo + 1; if (!a.delta) tailCuts++; }
+    apply(st, r.actions, t); checkInvariants(st, mx, `fold-day@${t / M}m`);
+    const covered = Math.max(...live(st).filter((s) => s.flavor === 'data').map((s) => s.max_rowid));
+    if (covered >= mx - 382 * 7) lastCovered = t; else worst = Math.max(worst, t - lastCovered);
+  }
+  ok(tailCuts >= 1 && tailCuts <= 2, `fold day: 1-2 tail re-cuts a day instead of 4 (got ${tailCuts})`);
+  ok(worst <= 35 * M, `fold day: new rows still reach a seed within ~35 min (worst ${worst / M} min)`);
+  ok(streamed < 4 * 1_040_000, `fold day: fewer rows streamed than 4 whole-tail re-cuts (${streamed.toLocaleString()})`);
 }
 
 console.log(`${fails ? 'FAILED' : 'ok'}: ${passes} passed, ${fails} failed`);

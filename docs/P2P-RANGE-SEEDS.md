@@ -73,8 +73,15 @@ p95 4-12 h. A whole-tail re-cut every 30 min would cost ~17% of the DB connectio
   slow tables waiting 6-8 h for 200 rows) rows are past the newest cut (tail or delta) and
   that cut is >= `deltaIntervalMs` (30 min) old, cut an open DELTA pair over `[tailHi+1..MAX(rowid)]` (ids + data,
   same lo/hi), retiring the previous delta. Cost O(rows since the tail). A delta a peer is pulling is re-cut at most
-  `deltaMaxBusyDeferMs` (2 h) late. The tail rules (R1/R1b/R2) are unchanged and retire the delta when they fire
-  (its rows are in the new tail). Deltas keep cutting while a busy tail's re-cut is deferred (#1456).
+  `deltaMaxBusyDeferMs` (2 h) late. The tail rules (R1/R2) retire the delta when they fire (its rows are in the new
+  tail). Deltas keep cutting while a busy tail's re-cut is deferred (#1456).
+- **Fold by size, not age (#20, 2026-11-28):** while a delta pair is live, R1b (re-cut every 6 h) does not apply. The
+  tail re-cuts, folding the delta in, once `deltaFoldRows` = sqrt(2 x rows/day x tail rows / 48) are past it, i.e.
+  once delta rows x hours since the tail cut >= tail rows. That minimizes rows streamed by tail re-cuts plus delta
+  re-cuts. Legacy (unchunked) tables use the same rule in `reseedDue` instead of the 6 h / 24 h age caps. A delta
+  older than `maxTailStaleMs` with rows past it (it stopped re-cutting) gives the age rules back
+  (`deltaCarriesNewRows`). Simulated over 4 days: a 1.04M-row tail growing 110k/day streams 41% fewer rows
+  (5 tail re-cuts instead of 16), a 100k-row table growing 5k/day 53% fewer.
 - **Identity:** a delta is an open range whose `range_lo` = an open range's `max_rowid + 1` (same table + flavor),
   `isDeltaSeed()`. No schema change.
 - **Advertising:** served hot, listed ONLY in catalog `rangeSeeds[]` with `delta: true` (and `pairInfohash`), never in
