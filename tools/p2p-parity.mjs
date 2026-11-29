@@ -26,6 +26,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { PEER_ID_COLS } from '../src/shared/peer-id-map.js';
 
 // ENGINE_ROOT: the live repo (apps/ is not in git, so a worktree copy of this tool needs it pointed there).
 const ROOT = process.env.ENGINE_ROOT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -51,9 +52,12 @@ function q(sql) {
 // length and its first 4 and last 12 characters' code points, each with its own weight. The weights are
 // fixed constants, so both hosts compute the identical number. Max ~2e8 per row; the SUM stays far
 // below 2^63 for any table size we have.
+// A req_id / r_id column is hashed as abs(): an imported row stores the peer's id negated (-ABS(id), snapshot-transfer.js),
+// so the same row reads "123" on the host that collected it and "-123" on the other.
+export const HASH_VER = 2;
 export function rowHash(cols) {
   return '(' + cols.map((c, ci) => {
-    const e = `CAST("${c}" AS TEXT)`;
+    const e = PEER_ID_COLS.includes(c) ? `CAST(abs(CAST("${c}" AS INTEGER)) AS TEXT)` : `CAST("${c}" AS TEXT)`;
     const t = [`coalesce(length(${e}),0)*${7 + ci}`];
     for (let i = 1; i <= 12; i++) t.push(`coalesce(unicode(substr(${e},-${i},1)),0)*${(i * 131 + ci * 17) % 997 + 1}`);
     for (let i = 1; i <= 4; i++) t.push(`coalesce(unicode(substr(${e},${i},1)),0)*${(i * 59 + ci * 23) % 991 + 1}`);
@@ -97,10 +101,17 @@ async function scan() {
   for (const t of tables()) {
     if (ONLY && t.table !== ONLY) continue;
     if (!present.has(t.table)) continue;
-    const s = (st.tables[t.table] ??= { key: t.cols, maxRowid: 0, days: {} });
+    const s = (st.tables[t.table] ??= { key: t.cols, hashVer: HASH_VER, maxRowid: 0, days: {} });
     if (JSON.stringify(s.key) !== JSON.stringify(t.cols)) { // re-keyed table: its totals no longer mean the same thing
       console.log(`${t.table}: key changed ${JSON.stringify(s.key)} -> ${JSON.stringify(t.cols)}, rebuilding`);
-      Object.assign(s, { key: t.cols, maxRowid: 0, days: {} });
+      Object.assign(s, { key: t.cols, hashVer: HASH_VER, maxRowid: 0, days: {} });
+    }
+    if ((s.hashVer || 1) !== HASH_VER) {   // only tables whose key has a req_id / r_id column hash differently now
+      if (t.cols.some((c) => PEER_ID_COLS.includes(c))) {
+        console.log(`${t.table}: row hash v${s.hashVer || 1} -> v${HASH_VER}, rebuilding`);
+        Object.assign(s, { maxRowid: 0, days: {} });
+      }
+      s.hashVer = HASH_VER;
     }
     const top = q(`SELECT MAX(rowid) AS m FROM "${t.table}"`)[0]?.m || 0;
     const h = rowHash(t.cols);
