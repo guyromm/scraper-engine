@@ -1,5 +1,9 @@
 # How to write an app collector that PERFORMS, DOESN'T HANG, DOESN'T WASTE, and ESCALATES
 
+**Read `docs/APP-AUTHORING.md` first.** It fixes where data comes from: traffic -> `r` -> SQL VIEW -> `snapshotMap`
+-> `*_snapshot`. A collector drives pages and keeps its own queue/attempt state; it never parses responses or writes
+data rows.
+
 Rules every `apps/<slug>/content/index.js` collector MUST follow. Written 2026-09-23 after the IG
 liker collector spent a full DAY rotating across profiles producing ~0 new likers while every monitor
 stayed green — because it measured the wrong things and had no defence against dead/unpredictable pages.
