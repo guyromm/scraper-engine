@@ -9,10 +9,12 @@
 // Usage:
 //   ./pg_config_dump              # dump to sql/config/
 //   ./pg_config_dump --stdout     # print to stdout instead
+//   ./pg_config_dump --host-dump <ops repo>   # this host's live config RECORD -> <ops>/<host>/config/ (see hostDump)
 
 import { execFileSync } from 'child_process';
 import { mkdirSync, writeFileSync } from 'fs';
-import { join, dirname } from 'path';
+import { join, dirname, resolve } from 'path';
+import os from 'os';
 import { fileURLToPath } from 'url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -149,7 +151,7 @@ const CONFIG_TABLES = [
 
 function query(sql) {
   const raw = execFileSync('node', [PSQL, '--json', sql], {
-    encoding: 'utf8',
+    encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
     cwd: ROOT,
   });
   return JSON.parse(raw);
@@ -261,4 +263,87 @@ function main() {
   console.log('Done. (No tarball rebuild — SQLite builds the DB at first run from sql/.)');
 }
 
-main();
+// ---- PER-HOST DUMP (2026-11-30, board #5593 / #5608: the maintainer's directive "config changes tracked in git") ----
+// `--host-dump DIR` writes THIS host's live configuration to DIR/<hostname>/config/<table>.sql: the engine's
+// remotes and _meta (app keys included) and every app's config tables. DIR is the PRIVATE ops repo
+// (scraper-engine-ops), never this repo: the engine repo is public (#185/2), and apps/<slug>/config/*.sql is the
+// install SEED that applyScraperPackage runs on every new install, so one host's targets must not go there.
+// The files are a RECORD (plain INSERTs in a stable order, for git diffs), not something any code applies.
+// Credentials are never SELECTED: each table's column list is pragma_table_info minus CRED_COL. Runtime columns
+// (visit stamps, cursors, claims) are left out so the diff shows config changes, not collector progress.
+const CRED_COL = /email|pass|jwt|secret|token|cookie|session|private|_key$|^key_|template|bearer|auth_?header/i;
+const RUNTIME_COL = /^last_|^next_|cursor|^claimed_|^updated_at$|^fetched_at$/i;
+const HOST_TABLES = [
+  // engine remotes (credentials are columns, never selected)
+  { table: 'import_remote', order: 'id' }, { table: 'sync_remote', order: 'id' }, { table: 'queue_remote', order: 'id' },
+  // app config tables: targets, searches, efforts (the live counterparts of the apps' seed files)
+  { table: 'fb_collection_target', order: 'url' }, { table: 'fb_marketplace_queries', order: 'id' },
+  { table: 'ig_collection_target', order: 'url' }, { table: 'ig_search_topics', order: 'id' },
+  { table: 'yad2_collection_effort', order: 'effort' },
+];
+// Runtime _meta keys on top of META_EXCLUDE_*: per-item stamps, holds, timers, caches, statuses.
+const HOST_META_RUNTIME = [/_next_at_ms$/, /_until_ms$/, /_pending$/, /_status(:|$)/, /watermark/, /_wm(:|$)/, /_visited:/,
+  /_attempt/, /_halt$/, /cursor/, /_wm_/, /streak/, /session_block/, /_last_/, /^running_build/, /_cache/, /_seen:/, /_block_until/, /^fb_react_attempt:/];
+const looksSecretValue = (v) => typeof v === 'string' && (/^eyJ[A-Za-z0-9_-]{10,}\./.test(v) || /-----BEGIN /.test(v));
+
+function hostDump(dir) {
+  const host = os.hostname().split('.')[0];
+  const outDir = join(dir, host, 'config');
+  mkdirSync(outDir, { recursive: true });
+  const written = [], withheld = [];
+  const tables = new Set(query(`SELECT name FROM sqlite_master WHERE type = 'table'`).map((r) => r.name));
+  const lit = (v) => (v === null || v === undefined ? 'NULL' : typeof v === 'number' ? String(v) : "'" + String(v).replace(/'/g, "''") + "'");
+  const header = (t, extra = '') => `-- ${t} on ${host}: live configuration RECORD (tools/config_dump.mjs --host-dump). Not applied by anything.\n`
+    + `-- Credential and runtime columns are never selected.${extra}\n`;
+
+  for (const spec of HOST_TABLES) {
+    if (!tables.has(spec.table)) continue;
+    const all = query(`SELECT name FROM pragma_table_info('${spec.table}')`).map((r) => r.name);
+    const cols = all.filter((c) => !CRED_COL.test(c) && !RUNTIME_COL.test(c));
+    const left = all.filter((c) => !cols.includes(c));
+    const rows = query(`SELECT ${cols.map((c) => `"${c}"`).join(', ')} FROM "${spec.table}" ORDER BY ${spec.order}`);
+    let body = header(spec.table, left.length ? ` Left out: ${left.join(', ')}.` : '');
+    for (const r of rows) {
+      const bad = cols.find((c) => looksSecretValue(r[c]));
+      if (bad) { withheld.push(`${spec.table}.${bad}`); continue; }
+      body += `INSERT INTO ${spec.table} (${cols.join(', ')}) VALUES (${cols.map((c) => lit(r[c])).join(', ')});\n`;
+    }
+    writeFileSync(join(outDir, spec.table + '.sql'), body);
+    written.push(`${spec.table} (${rows.length})`);
+  }
+
+  // Config values are small; a value over 64 KB is a runtime blob (caches, analysis maps). Its NAME is listed, its
+  // value is never read (reading them all overflowed the db.mjs pipe).
+  const big = query(`SELECT key FROM _meta WHERE length(value) > 65536 ORDER BY key`).map((r) => r.key);
+  const metaRows = query(`SELECT key, value FROM _meta WHERE value IS NULL OR length(value) <= 65536 ORDER BY key`);
+  let meta = header('_meta', ' Runtime keys (stamps, holds, timers, caches, peer state) and credential-like keys are left out.'
+    + (big.length ? `\n-- Values over 64 KB not dumped (runtime blobs): ${big.join(', ')}.` : ''));
+  let n = 0;
+  for (const { key, value } of metaRows) {
+    if (META_EXCLUDE_KEYS.includes(key) || ['snaptbl_ver:', 'mat_wm:', 'mat_lastrun:', 'rollup_wm:', 'sw_', 'p2p_'].some((p) => key.startsWith(p))) continue;
+    if (HOST_META_RUNTIME.some((re) => re.test(key))) continue;
+    if (isSecretKey(key) || looksSecretValue(value)) { withheld.push('_meta.' + key); continue; }
+    meta += `INSERT INTO _meta (key, value) VALUES (${lit(key)}, ${lit(value)});\n`; n++;
+  }
+  writeFileSync(join(outDir, '_meta.sql'), meta);
+  written.push(`_meta (${n})`);
+
+  console.log(`host dump -> ${outDir}: ${written.join(', ')}`);
+  if (withheld.length) console.warn(`  withheld as credential-like (names only): ${withheld.join(', ')}`);
+}
+
+const hostIdx = process.argv.indexOf('--host-dump');
+if (hostIdx >= 0) {
+  const dir = process.argv[hostIdx + 1];
+  if (!dir || dir.startsWith('--')) { console.error('usage: config_dump.mjs --host-dump <ops repo dir>'); process.exit(2); }
+  // ONLY into a clone of the private ops repo: a path check alone missed a worktree copy writing into the live repo.
+  let origin = '';
+  try { origin = execFileSync('git', ['-C', dir, 'remote', 'get-url', 'origin'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch {}
+  if (!/[:/]scraper-engine-ops(\.git)?$/.test(origin)) {
+    console.error('config_dump: --host-dump writes only into a clone of the private scraper-engine-ops repo (origin of ' + dir + ': ' + (origin || 'none') + ')');
+    process.exit(2);
+  }
+  hostDump(dir);
+} else {
+  main();
+}
