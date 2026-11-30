@@ -780,6 +780,11 @@
     'no-data-backoff': 'its last pull brought no new rows; backing off',
   };
   let rangeWaits = $state({ now: Date.now(), minMs: 30 * 60_000, waits: [] });
+  // App scope (#431 step 2c): the download slots and queue show only the app's tables; the heading still gives the
+  // all-apps totals, since the lanes are shared.
+  const inScope = (table) => !scope || scope === 'engine' || String(table || '').startsWith(scope);
+  const shownDownloads = $derived((p2pState.downloads || []).filter((d) => inScope(d.table)));
+  const shownQueue = $derived((p2pState.dlQueue || []).filter((q) => inScope(q.table)));
   const shownWaits = $derived((rangeWaits.waits || []).filter((w) => !scope || scope === 'engine' || String(w.table || '').startsWith(scope)));
   async function loadRangeWaits() { try { rangeWaits = await p2p.fetchRangeWaits(); } catch { /* P2P off: keep the last */ } }
 
@@ -1472,8 +1477,8 @@
     <!-- Active download slots -->
     {#if p2pState.downloads?.length > 0 || p2pState.dlQueue?.length > 0}
       <div class="section dl-slots">
-        <h3>Download Slots ({p2pState.downloads?.length || 0}/{1} active, {p2pState.dlQueue?.length || 0} queued)</h3>
-        {#each (p2pState.downloads || []) as dl (dl.dlKey)}
+        <h3>Download Slots ({shownDownloads.length} active, {shownQueue.length} queued{scope && scope !== 'engine' ? ` for this app; all apps: ${p2pState.downloads?.length || 0} active, ${p2pState.dlQueue?.length || 0} queued` : ''})</h3>
+        {#each shownDownloads as dl (dl.dlKey)}
           {@const peerId = dl.dlKey.split(':')[0]}
           {@const peerEntry = p2pState.peers?.[peerId]}
           {@const pLabel = p2pState.peerLabels?.[peerId] || peerEntry?.displayName || peerId.slice(0, 8)}
@@ -1491,9 +1496,9 @@
             <button class="dl-slot-cancel" onclick={() => p2p.cancelDownload(dl.dlKey)} title="Cancel">✕</button>
           </div>
         {/each}
-        {#if p2pState.dlQueue?.length > 0}
+        {#if shownQueue.length > 0}
           <div class="dl-queue-summary">
-            Queue: {#each p2pState.dlQueue.slice(0, 5) as q, i (q.dlKey)}
+            Queue: {#each shownQueue.slice(0, 5) as q, i (q.dlKey)}
               {#if i > 0}, {/if}
               {@const qPeerId = q.peerId || q.dlKey.split(':')[0]}
               {@const qPeer = p2pState.peerLabels?.[qPeerId] || p2pState.peers?.[qPeerId]?.displayName || qPeerId.slice(0, 8)}
@@ -1502,8 +1507,8 @@
                 onclick={() => p2p.boostDownload(q.dlKey)}
               >{qPeer}/{shortName(q.table)}.{q.flavor} ({(q.rows || 0).toLocaleString()})</span>
             {/each}
-            {#if p2pState.dlQueue.length > 5}
-              <span class="hint"> +{p2pState.dlQueue.length - 5} more</span>
+            {#if shownQueue.length > 5}
+              <span class="hint"> +{shownQueue.length - 5} more</span>
             {/if}
           </div>
         {/if}
