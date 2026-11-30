@@ -3928,7 +3928,16 @@ function computeDownloadQueue() {
     if (entry.rangeSeeds?.length) rangePeers.push({ peerId, rangeSeeds: entry.rangeSeeds });
   }
   // A range that now has a magnet was served: its warm back-off (requestWarmRanges) starts over.
-  if (_warmMiss.size) for (const { peerId, rangeSeeds } of rangePeers) for (const s of rangeSeeds) if (s?.magnet) _warmMiss.delete(warmMissKey(peerId, s));
+  // Logged once per asked range (2026-11-30): without this line the consumer could not tell "the magnet never came"
+  // from "it came and the download waits for a lane" — dev-a's log said it warmed ranges that dev-b's log kept asking for.
+  if (_warmMiss.size) for (const { peerId, rangeSeeds } of rangePeers) for (const s of rangeSeeds) {
+    if (!s?.magnet) continue;
+    const mk = warmMissKey(peerId, s);
+    const miss = _warmMiss.get(mk);
+    if (!miss) continue;
+    _warmMiss.delete(mk);
+    persistP2p('info', `↓ ${peerLabel(peerId)}/${shortTable(s.table)}.${s.flavor}: magnet arrived for cold range #${s.id} after ${miss.n} ask(s) since ${miss.first}`);
+  }
   const doneOrStaged = { has: (ih) => rangeDone.has(ih) || rangeStaged.has(ih) };
   const sel = selectRangeDownloads({ peers: rangePeers, rangeDone: doneOrStaged, pairAnalysis, inFlightTF,
     attempted: rangeAttempted, warmAsked: rangeWarmAsked, resumable: new Set(_resumable ? _resumable.keys() : []),
