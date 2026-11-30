@@ -11,6 +11,7 @@
   import DbInfo from './views/DbInfo.svelte';
   import AppsView from './views/AppsView.svelte';
   import SnapshotsView from './views/SnapshotsView.svelte';
+  import ParsersPanel from './lib/ParsersPanel.svelte';
   import ConfigTab from './views/ConfigTab.svelte';
   import LlmView from './views/LlmView.svelte';
 
@@ -462,7 +463,7 @@
       {:else if (active.tab === 'data' || active.tab === 'p2p') && prefixOf[active.scope] == null}
         <div class="pending-kind"><p>Loading {active.scope}'s tables…</p></div>
       {:else if active.tab === 'data'}
-        {#key active.scope}<SnapshotsView scope={prefixOf[active.scope]} only={DATA_SUBTABS} />{/key}
+        {#key active.scope}<ParsersPanel slug={active.scope} /><SnapshotsView scope={prefixOf[active.scope]} only={DATA_SUBTABS} />{/key}
       {:else if active.tab === 'p2p'}
         {#key active.scope}<SnapshotsView scope={prefixOf[active.scope]} only={['network']} />{/key}
       {:else}

@@ -69,8 +69,11 @@ approved this on 2026-11-30. A registered parser follows the same rules as a vie
   The same capture always gives the same output.
 - **Re-runnable:** bump `version` and the engine restarts the cursor at 0. It re-parses every stored capture and
   REPLACES the earlier output; no re-visit is needed.
-- **Failures are loud, not fatal:** a row whose parse throws is written to `log` (level error) and to the job's
-  `last_error`, then skipped. The next version bump parses it again.
+- **Failures are loud, not fatal:** a row whose parse throws is written to `log` (level error), to the job's
+  `last_error`, and to a cumulative per-version record (`_meta parser_errors:<slug>:<name>`), then skipped. The
+  app's Data tab shows each parser's cursor and its failed rows. The next version bump parses them again.
+- **Bounded batches:** `batch` rows (1-50, default 5) and at most `maxBatchBytes` of `v` per batch (default 8 MB,
+  256 KB-32 MB; at least one row), because the batch is copied into the sandbox.
 - **The collector still writes no data rows.** To know how many results a page held, it waits until the parser's
   cursor has passed the page's r.id, then counts the output table WHERE req_id = that r.id.
 - The output table is an ordinary snapshot table (section 4: uidx on the conflict key, req_id index). It has NO

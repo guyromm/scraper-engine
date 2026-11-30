@@ -238,12 +238,24 @@ async function runParser(app, p, maxBatches = 4) {
   let processed = 0, written = 0, done = false;
   for (let b = 0; b < maxBatches && !done; b++) {
     const t0 = Date.now();
-    let batch = [];
-    for (const op of p.ops) {   // one index seek per op, then the oldest `batch` across them
-      batch = batch.concat(await q(`SELECT id, ts, url, s, op, v FROM r WHERE op = ? AND id > ? ORDER BY id LIMIT ?`, [op, cursor, p.batch]));
+    // Oldest rows first, ONE AT A TIME (one r_op_id_idx seek per op for the next id), until `batch` rows or
+    // maxBatchBytes of v (the batch is copied into the sandbox; HTML/RSC rows can be several MB). Always >= 1 row.
+    const batch = [];
+    let bytes = 0, at = cursor;
+    while (batch.length < p.batch && (batch.length === 0 || bytes < p.maxBatchBytes)) {
+      let next = null;
+      for (const op of p.ops) {
+        const r1 = (await q(`SELECT id FROM r WHERE op = ? AND id > ? ORDER BY id LIMIT 1`, [op, at]))[0];
+        if (r1 && (next == null || r1.id < next)) next = r1.id;
+      }
+      if (next == null) break;
+      const row = (await q(`SELECT id, ts, url, s, op, v FROM r WHERE id = ?`, [next]))[0];
+      at = next;
+      if (!row) continue;
+      bytes += row.v == null ? 0 : String(row.v).length;
+      if (batch.length > 0 && bytes > p.maxBatchBytes) break;   // over the cap: this row starts the next batch
+      batch.push(row);
     }
-    batch.sort((a, b2) => a.id - b2.id);
-    batch = batch.slice(0, p.batch);
     if (!batch.length) { done = true; await saveJobOk(app.slug, job, `${p.version}:${cursor}`, 0, Date.now() - t0); break; }
     const results = await parseInSandbox(p.name, batch);
     const errs = [];
@@ -266,11 +278,24 @@ async function runParser(app, p, maxBatches = 4) {
     }
     cursor = batch[batch.length - 1].id;
     processed += batch.length;
-    done = batch.length < p.batch;
+    done = batch.length < p.batch && bytes <= p.maxBatchBytes;
     if (errs.length) {
       const msg = `parser ${app.slug}/${p.name}: ${errs.length} row(s) failed: ${errs.slice(0, 3).join(' | ')}`.slice(0, 900);
       console.warn(`[compute] ${msg}`);
       try { await exec(`INSERT INTO log (source, level, msg) VALUES (?, 'error', ?)`, [app.slug, msg]); } catch {}
+      // CUMULATIVE failure record for this parser version, shown on the app's Data tab (ParsersPanel), so skipped
+      // rows stay visible after the next clean batch clears last_error. Resets when the version changes.
+      try {
+        const k = `parser_errors:${app.slug}:${p.name}`;
+        let rec = null;
+        try { rec = JSON.parse((await q(`SELECT value FROM _meta WHERE key = ?`, [k]))[0]?.value || 'null'); } catch {}
+        if (!rec || rec.version !== p.version) rec = { version: p.version, failed: 0, ids: [] };
+        rec.failed += errs.length;
+        rec.ids = rec.ids.concat(errs.map(e => Number((/^r\.id (\d+)/.exec(e) || [])[1]) || null).filter(Boolean)).slice(-20);
+        rec.last = errs[0].slice(0, 300);
+        rec.at = new Date().toISOString();
+        await exec(`INSERT INTO _meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, [k, JSON.stringify(rec)]);
+      } catch {}
       await saveJobOk(app.slug, job, `${p.version}:${cursor}`, batch.length, Date.now() - t0);
       await saveJobErr(app.slug, job, msg, Date.now() - t0);
     } else {

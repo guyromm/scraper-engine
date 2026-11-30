@@ -199,7 +199,9 @@ export async function computeAppsConfig(db) {
     const parsers = (raw?.parsers?.entry && Array.isArray(raw.parsers.items) ? raw.parsers.items : [])
       .filter(p => p && p.name && Array.isArray(p.ops) && p.ops.length && p.table && p.conflict)
       .map(p => ({ name: String(p.name), ops: p.ops.map(String), table: String(p.table), conflict: String(p.conflict),
-                   version: String(p.version || '1'), batch: Math.max(1, Math.min(50, Number(p.batch) || 5)) }));
+                   version: String(p.version || '1'), batch: Math.max(1, Math.min(50, Number(p.batch) || 5)),
+                   // bytes per batch (sum of length(v)): the batch is copied into the sandbox, and HTML/RSC rows can be MBs
+                   maxBatchBytes: Math.max(256 * 1024, Math.min(32 * 1048576, Number(p.maxBatchBytes) || 8 * 1048576)) }));
     if (!hasJobs && !parsers.length) continue;
     out.push({
       slug: row.id,
