@@ -76,7 +76,7 @@ async function loginToken(remote) {
 }
 
 // A BORROWED TOKEN (2026-11-16, #2883): auth_remote_id names a push remote of the SAME service whose token (static,
-// or from that remote's own login) authenticates this import, e.g. client-c's one collector token for both its
+// or from that remote's own login) authenticates this import, e.g. one consumer service's collector token for both its
 // ingest and its matched-post list. The token is only ever sent to that remote's own origin.
 export function sameOrigin(a, b) {
   try { return new URL(a).origin === new URL(b).origin; } catch { return false; }

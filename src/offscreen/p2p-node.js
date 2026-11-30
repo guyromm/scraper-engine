@@ -5250,6 +5250,44 @@ function dlGuardRefuse(tf, msg) {
   persistP2p('warn', msg);
 }
 const _rangeGuardMsg = new Map();   // table → last refusal (logged once per distinct message)
+
+// WHO IS PULLING A SEED (#20, 2026-11-30). The tail/delta planners defer a re-cut while a peer is downloading the seed.
+// That used to be "the torrent has any wire": on 11-28 ig_search_posts delta #10846 was held 2 h (16:33 -> 18:36Z, the
+// deltaMaxBusyDeferMs cap) by a wire that was not a download — the peer had pulled it in 16 s and destroyed its torrent, and
+// no other peer had IG tables. A wire is a download only while the peer is interested AND still lacks a piece; a peer
+// that holds every piece (seeding back, HaveAll) or never asked for anything does not freeze the cut.
+function wireIsPulling(wire, torrent) {
+  if (!wire || !wire.peerInterested) return false;
+  const n = torrent?.pieces?.length || 0;
+  const pp = wire.peerPieces;
+  if (!n || typeof pp?.get !== 'function') return true;   // unknown piece map: keep the old, safe answer
+  for (let i = 0; i < n; i++) if (!pp.get(i)) return true;
+  return false;
+}
+function seedPullers(seedId) {
+  const t = activeTorrents.get(seedId)?.torrent;
+  return (t?.wires || []).filter((w) => wireIsPulling(w, t)).map((w) => String(w.peerId || '?').slice(-8));
+}
+function busySeeds(tableSeeds) {
+  const m = new Map();
+  for (const s of tableSeeds) { const p = seedPullers(s.id); if (p.length) m.set(s.id, p); }
+  return m;
+}
+// A deferral is persisted once per distinct (note, pullers), so which peer held a cut back is readable afterwards.
+const _deferMsg = new Map();   // table → last persisted deferral line
+function logPlanNotes(kind, table, notes, busy) {
+  const deferred = [];
+  for (const n of notes || []) {
+    if (!/deferred: a peer is downloading/.test(n)) { logMsg(`${kind} ${shortTable(table)}: ${n}`); continue; }
+    const id = Number((n.match(/#(\d+)/) || [])[1]);
+    const ids = [...busy.keys()].filter((k) => k === id || Math.abs(k - id) === 1);   // the ids/data pair
+    const peers = [...new Set(ids.flatMap((k) => busy.get(k) || []))];
+    deferred.push(`${n} (pulling: ${peers.join(', ') || '?'})`);
+  }
+  const msg = deferred.length ? `${kind} ${shortTable(table)}: ${deferred.join('; ')}` : null;
+  if (msg && _deferMsg.get(table) !== msg) persistP2p('info', msg);
+  if (msg) _deferMsg.set(table, msg); else _deferMsg.delete(table);
+}
 // A legacy table's delta pair (#20/6) is open range seeds, but it does not make the table chunked.
 const isTableChunkedOrEligible = (seeds, chunkMinBytes) =>
   seeds.some((s) => s.range_lo != null && !isLegacyDelta(s, seeds))
@@ -5287,11 +5325,12 @@ async function reconcileTableRanges(table, tableSeeds) {
   }
   const mx = Number((await _queryWorker(`SELECT MAX(rowid) AS m FROM "${table}"`, []))?.rows?.[0]?.m || 0);
   const rrRaw = await metaValue(`p2p_range_rows:${table}`);
+  const busy = busySeeds(tableSeeds);
   const plan = planTableRanges({
     maxRowid: mx, rangeRows: rrRaw != null ? Number(rrRaw) : null, nowMs: Date.now(),
     live: tableSeeds.map((s) => ({ ...s, created_ms: dbUtcMs(s.created_at) })),
     activating: new Set(_activating.keys()), cfg: await rangePlannerCfg(),
-    busy: new Set(tableSeeds.map((s) => s.id).filter((id) => (activeTorrents.get(id)?.torrent?.wires?.length || 0) > 0)),
+    busy: new Set(busy.keys()),
   });
   if (plan.mode === 'legacy') return null;
   const hotOf = (list) => list.filter((s) => s.range_lo != null && Number(s.range_closed) !== 1 && !s.retired_at).map((s) => s.id);
@@ -5320,7 +5359,7 @@ async function reconcileTableRanges(table, tableSeeds) {
     await _queryWorker('INSERT INTO _meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
       [`p2p_range_rows:${table}`, String(plan.rangeRows)]);
   }
-  for (const n of plan.notes || []) logMsg(`range ${shortTable(table)}: ${n}`);
+  logPlanNotes('range', table, plan.notes, busy);
   const created = [];
   let heavy = false;   // anything but delta cuts (#20): tails, closed ranges. The tick does one heavy table at a time.
   for (const a of actions) {
@@ -5364,13 +5403,14 @@ async function reconcileTableRanges(table, tableSeeds) {
 // Returns the created seed ids (activated here).
 async function reconcileLegacyDelta(table, tableSeeds) {
   const mx = Number((await _queryWorker(`SELECT MAX(rowid) AS m FROM "${table}"`, []))?.rows?.[0]?.m || 0);
+  const busy = busySeeds(tableSeeds);
   const plan = planLegacyDelta({
     maxRowid: mx, nowMs: Date.now(), cfg: await rangePlannerCfg(),
     live: tableSeeds.map((s) => ({ ...s, created_ms: dbUtcMs(s.created_at) })),
     activating: new Set(_activating.keys()),
-    busy: new Set(tableSeeds.map((s) => s.id).filter((id) => (activeTorrents.get(id)?.torrent?.wires?.length || 0) > 0)),
+    busy: new Set(busy.keys()),
   });
-  for (const n of plan.notes) logMsg(`delta ${shortTable(table)}: ${n}`);
+  logPlanNotes('delta', table, plan.notes, busy);
   if (!plan.actions.length) return [];
   const created = [];
   for (const a of plan.actions) {

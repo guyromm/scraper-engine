@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS import_remote (  /* Engine-level HTTPS IMPORT lists: 
   enabled             INTEGER NOT NULL DEFAULT 1,
   created_at          TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 , auth_remote_id INTEGER                            -- sync_remote id whose token authenticates this import instead of
-                                                    -- login_url (2026-11-16, #2883: client-c issues one static collector
+                                                    -- login_url (2026-11-16, #2883: a consumer service issues one static collector
                                                     -- token, held by its push remote). Sent ONLY when get_url has the same
                                                     -- origin as that remote's post_url: a token never goes to another host.
 , method TEXT NOT NULL DEFAULT 'GET'               -- GET, or POST (a PostgREST /rpc/ function; the body is {})
