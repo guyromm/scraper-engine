@@ -182,6 +182,7 @@
     dashError = null; bundle = null; sandboxReady = false; initPosted = false;
     try {
       const res = await chrome.runtime.sendMessage({ type: 'scraper:dashboard-bundle', slug });
+      if (res?.none) { dashError = 'none'; return; }   // ships no dashboard: placeholder, not an error
       if (!res || res.error) throw new Error(res?.error || 'no dashboard bundle');
       bundle = res; initSandbox();
     } catch (e) { dashError = e.message; }

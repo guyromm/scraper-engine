@@ -11,7 +11,7 @@ const msg = document.getElementById('msg');
 // the bundle file lives in the app's git repo (e.g. 'dashboard/bundle.js').
 async function loadAppDashboardBundle() {
   const res = await chrome.runtime.sendMessage({ type: 'scraper:dashboard-bundle' });
-  if (!res || res.error) throw new Error(res?.error || 'no dashboard bundle available');
+  if (!res || res.error || res.none) throw new Error(res?.error || 'no dashboard bundle available');
   return res;   // { code, slug, manifest }
 }
 

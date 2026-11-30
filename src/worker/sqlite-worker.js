@@ -1424,12 +1424,15 @@ self.onmessage = async (e) => {
         // payload.slug: the shell asks per-app when you switch tabs. Falling back to
         // resolveActiveDashboard (first enabled app with a dashboard) would render yad2's UI
         // under the Facebook tab when Facebook ships no dashboard. When the requested app has
-        // none, return a clear error so the shell shows a placeholder, not a stale sibling app.
+        // none, answer { none: true } so the shell shows a placeholder, not a stale sibling app.
+        // NOT an error (2026-11-30): since the UI shell (#431 step 1) every app has an Overview tab, and
+        // tiktok/lastminute/daka90 ship no dashboard by design; reporting that as an error put three
+        // false UI ERRORS in front of the maintainer on the first visit.
         const { resolveDashboardBundle, resolveActiveDashboard } = await import('./scraper-runtime.js');
         const b = payload.slug
           ? await resolveDashboardBundle(db, payload.slug)
           : await resolveActiveDashboard(db);
-        result = b || { error: `app '${payload.slug || '(active)'}' ships no dashboard bundle` };
+        result = b || { none: true, slug: payload.slug || null };
         break;
       }
 
