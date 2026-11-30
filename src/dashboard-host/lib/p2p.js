@@ -57,6 +57,12 @@ export async function fetchAnalysis(dlKey) {
   return r?.error ? null : r;
 }
 
+/** Closed ranges the download queue is leaving out now, with reason and since (#617, #431 step 2b). */
+export async function fetchRangeWaits() {
+  const r = await send({ type: 'p2p:range-waits' });
+  return r?.waits ? r : { now: Date.now(), minMs: 0, waits: [] };
+}
+
 // ---- RPC helpers ----
 
 async function send(msg) {

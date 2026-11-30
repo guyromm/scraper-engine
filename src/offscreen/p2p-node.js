@@ -5855,6 +5855,14 @@ async function handleMessage(msg) {
       const r = analyzeResults.get(String(msg.dlKey || ''));
       return r ? { ...r, dlKey: msg.dlKey } : { error: 'no such analysis' };
     }
+    // The range-wait report (#617) for the P2P screen (#431 step 2b): every closed range the queue is leaving out right
+    // now, with why and since when. In memory, from the last queue pass; no DB query.
+    case 'p2p:range-waits': {
+      const waits = [...rangeWait.values()].map((w) => ({ peer: peerLabel(w.peerId) || String(w.peerId).slice(0, 8),
+        table: w.table, flavor: w.flavor, lo: w.lo, hi: w.hi, since: w.since, reason: w.reason }));
+      waits.sort((a, b) => a.since - b.since);
+      return { now: Date.now(), minMs: RANGE_WAIT_MIN_MS, waits };
+    }
 
     // LEAN PEERS VIEW (2026-10-19). p2p:get-state is ~2.4 MB (every past analysis with histograms); a dashboard that
     // only needs "who is connected and what do they seed" was pulling all of it through the scraper.scraper-engine relay.

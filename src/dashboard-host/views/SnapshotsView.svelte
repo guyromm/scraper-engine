@@ -767,6 +767,22 @@
     return () => p2p.offStateChange();
   });
 
+  // WAITING RANGES (#431 step 2b): the downloader's range-wait report (#617) on screen. In memory in the offscreen,
+  // so polling it costs no DB query; refreshed with the seeds (every 30 s) while the P2P tab is open.
+  const WAIT_REASON = {
+    'table-off': 'auto-download is off for this table',
+    'ids-pair-unanalysed': 'waits for its ids range to be downloaded and analysed first',
+    'cold-warm-asked': 'cold on the peer: asked the peer to build and serve it, no magnet yet',
+    'cold-waiting': 'cold on the peer: waiting before asking again',
+    'retry-clock': 'a recent attempt failed; waiting for the retry clock',
+    'table-busy': 'another download of this table is in flight',
+    'queued': 'passed every check; waits for a free download lane',
+    'no-data-backoff': 'its last pull brought no new rows; backing off',
+  };
+  let rangeWaits = $state({ now: Date.now(), minMs: 30 * 60_000, waits: [] });
+  const shownWaits = $derived((rangeWaits.waits || []).filter((w) => !scope || scope === 'engine' || String(w.table || '').startsWith(scope)));
+  async function loadRangeWaits() { try { rangeWaits = await p2p.fetchRangeWaits(); } catch { /* P2P off: keep the last */ } }
+
   // Load seeds when Network tab is shown, auto-refresh every 30s
   const SEEDS_REFRESH_MS = 30_000;
   let seedsNextRefresh = $state(0); // epoch ms of next refresh
@@ -775,9 +791,11 @@
   $effect(() => {
     if (subTab !== 'network') return;
     loadSeeds();
+    loadRangeWaits();
     seedsNextRefresh = Date.now() + SEEDS_REFRESH_MS;
     const refreshTimer = setInterval(() => {
       loadSeeds();
+      loadRangeWaits();
       seedsNextRefresh = Date.now() + SEEDS_REFRESH_MS;
     }, SEEDS_REFRESH_MS);
     const tickTimer = setInterval(() => {
@@ -1489,6 +1507,24 @@
             {/if}
           </div>
         {/if}
+        {#if shownWaits.length > 0}
+          <details class="range-waits" open={shownWaits.some((w) => rangeWaits.now - w.since >= rangeWaits.minMs)}>
+            <summary>Waiting ranges ({shownWaits.length}) — closed ranges the queue is leaving out, and why</summary>
+            <table>
+              <thead><tr><th>Peer</th><th>Table</th><th>Flavor</th><th class="num">Rows from</th><th class="num">to</th><th>Why</th><th class="num">Waiting</th></tr></thead>
+              <tbody>
+                {#each shownWaits as w (w.peer + w.table + w.flavor + w.lo)}
+                  <tr class:long={rangeWaits.now - w.since >= rangeWaits.minMs}>
+                    <td>{w.peer}</td><td>{shortName(w.table)}</td><td>{w.flavor}</td>
+                    <td class="num">{Number(w.lo).toLocaleString()}</td><td class="num">{Number(w.hi).toLocaleString()}</td>
+                    <td title={WAIT_REASON[w.reason] || ''}>{w.reason}</td>
+                    <td class="num">{Math.round((rangeWaits.now - w.since) / 60000)} min</td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </details>
+        {/if}
       </div>
     {/if}
 
@@ -2084,6 +2120,12 @@
   .dl-slot-peers { font-size: 11px; color: #888; }
   .dl-slot-cancel { background: none; border: none; cursor: pointer; color: #c00; font-size: 13px; padding: 0 4px; line-height: 1; }
   .dl-queue-summary { font-size: 11px; color: #666; padding: 4px 0; border-top: 1px solid #eee; margin-top: 4px; }
+  .range-waits { margin-top: 6px; font-size: 11px; }
+  .range-waits summary { cursor: pointer; color: #555; }
+  .range-waits table { width: 100%; border-collapse: collapse; margin-top: 4px; }
+  .range-waits th, .range-waits td { padding: 2px 6px; border-bottom: 1px solid #f0f0f0; text-align: left; }
+  .range-waits td.num, .range-waits th.num { text-align: right; }
+  .range-waits tr.long td { color: #b45309; }
   .dl-q-item { cursor: pointer; color: #1a73e8; }
   .dl-q-item:hover { text-decoration: underline; }
   .dl-q-item.boosted { font-weight: 600; }
