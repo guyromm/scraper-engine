@@ -89,6 +89,12 @@ const source = opt('--source');
 if (!source || !/^[0-9a-f]{40}$/.test(source)) die('--source SHA (the full private commit the export was built from) is required');
 const repo = resolve(opt('--repo') || (slug === 'engine' ? ROOT : join(ROOT, 'apps', slug)));
 const branch = opt('--branch') || (slug === 'engine' ? 'ext-sqlite' : 'master');
+// SECOND SWITCH (#185/2, 2026-11-30): the first cutover (11-24) grafted the public ROOT; since then github-sync has added
+// one squashed public commit per merged review on top of it, while this repo kept its own commits on the same root. To move
+// onto the public line again, --onto-public-tip accepts a public master that HAS parents, provided it descends from a
+// public commit this app already has a graft row for (so the public line is the one already adopted), and keeps the old tip
+// under a fresh name (--final-name, default private/<branch>-final-<n>) because private/<branch>-final exists from the first.
+const ontoTip = rest.includes('--onto-public-tip');
 const termsFile = process.env.PUBLIC_EXPORT_TERMS || join(ROOT, '.public-export-terms.json');
 const terms = (() => { try { return JSON.parse(readFileSync(termsFile, 'utf8')); } catch { return null; } })();
 const q = (s) => String(s).replace(/'/g, "''");
@@ -100,6 +106,14 @@ const P = tryGit(pubDir, ['rev-parse', 'master']);
 if (!P) die(`${pubDir} has no master`);
 const pParents = git(pubDir, ['rev-list', '--parents', '-n', '1', P]).split(' ').slice(1);
 const oldTip = tryGit(repo, ['rev-parse', '--verify', `refs/heads/${branch}`]);
+const finalName = (() => {
+  const want = opt('--final-name');
+  if (want) return want;
+  const base = `private/${branch}-final`;
+  if (!ontoTip) return base;
+  for (let n = 2; n < 100; n++) if (!tryGit(repo, ['rev-parse', '--verify', '-q', `refs/heads/${base}-${n}`])) return `${base}-${n}`;
+  return `${base}-x`;
+})();
 if (!oldTip) die(`${repo} has no branch ${branch}`);
 const head = tryGit(repo, ['symbolic-ref', '-q', 'HEAD']);
 const row = sqlRows(`SELECT id, scraper_id, installed_sha FROM scraper WHERE id='${q(slug)}'`)[0];
@@ -124,14 +138,19 @@ const modifiedKept = modified.filter((f) => pubFiles.has(f));
 const modifiedDropped = modified.filter((f) => !pubFiles.has(f) && !(slug === 'engine' && f.startsWith('dist/')));
 // workers that act on this checkout (their command lines name this ROOT)
 const procs = (() => { try { return execFileSync('ps', ['-eww', '-o', 'args'], { encoding: 'utf8' }).split('\n'); } catch { return []; } })();
-const running = (needle) => procs.some((a) => a.includes(ROOT) && a.includes(needle) && !a.includes('code-cutover.mjs'));
+const running = (needle) => procs.some((a) => (a.includes(repo) || a.includes(ROOT)) && a.includes(needle) && !a.includes('code-cutover.mjs'));
 const busy = [['vite build --watch', 'vite'], ['app-dev', 'app-dev'], ['engine-autoupdate', 'engine-autoupdate'], ['rev-watch', 'rev-watch']]
   .filter(([needle]) => running(needle)).map(([, name]) => name);
 
 const checks = [];
 const check = (c, m) => checks.push([!!c, m]);
 check(oldTip === source, `repo ${branch} is the export's source ${source.slice(0, 10)} (tip ${oldTip.slice(0, 10)}): both instances switch from the same tip`);
-check(pParents.length === 0, `public root ${P.slice(0, 10)} is parentless`);
+if (!ontoTip) check(pParents.length === 0, `public root ${P.slice(0, 10)} is parentless`);
+else {
+  const grafted = graftTable ? sqlRows(`SELECT commit_sha FROM p2p_code_graft WHERE app='${q(slug)}'`).map((r) => r.commit_sha) : [];
+  const onLine = grafted.filter((g) => tryGit(pubDir, ['merge-base', '--is-ancestor', g, P]) !== null);
+  check(onLine.length > 0, `public master ${P.slice(0, 10)} continues an already-grafted public commit (${onLine.map((g) => g.slice(0, 10)).join(', ') || 'none of ' + grafted.length})`);
+}
 check(treeOf(pubDir, P) !== treeOf(repo, oldTip), 'public root tree differs from the old tip tree (equal-tree hazard)');
 check(head === `refs/heads/${branch}`, `${repo} is on ${branch} (HEAD ${head || 'detached'})`);
 check(storeHead === oldTip, `DB store ${branch} = repo ${branch} (store ${String(storeHead).slice(0, 10)})`);
@@ -139,7 +158,7 @@ check(row.installed_sha === oldTip, `installed_sha = old tip (${String(row.insta
 check(staged.length === 0, `nothing staged (${staged.length})`);
 check(graftTable, 'p2p_code_graft exists (review #301 live, migration 15 ran)');
 check(!busy.length, `workers that act on the tree are stopped (running: ${busy.join(', ') || 'none'})`);
-check(!tryGit(repo, ['rev-parse', '--verify', '-q', `refs/heads/private/${branch}-final`]), `private/${branch}-final does not exist yet`);
+check(!tryGit(repo, ['rev-parse', '--verify', '-q', `refs/heads/${finalName}`]), `${finalName} does not exist yet`);
 check(!git(repo, ['for-each-ref', '--format=%(refname)', 'refs/replace/']), 'no git replace refs in the repo');
 check(!modified.filter((f) => !(slug === 'engine' && f.startsWith('dist/'))).length || terms, 'uncommitted files can be scrubbed (export terms file present)');
 // The exporting instance can prove the public tree IS its tip's export: re-run the export in memory, compare blob by blob.
@@ -154,7 +173,8 @@ if (terms) {
       const p = pubLs.get(f), mode = res.modes.get(f) || '100644';
       if (!p) diffs.push(`+${f}`); else if (p.sha !== blob(buf) || p.mode !== mode) diffs.push(`~${f}`);
     }
-    for (const f of pubLs.keys()) if (!res.out.has(f)) diffs.push(`-${f}`);
+    // .public-export.json is the publish's own metadata (github-sync / publish write it), not part of the export
+    for (const f of pubLs.keys()) if (!res.out.has(f) && f !== '.public-export.json') diffs.push(`-${f}`);
     same = !diffs.length; why = diffs.slice(0, 5).join(' ');
   } catch (e) { why = e.message.slice(0, 120); }
   if (prevEnv === undefined) delete process.env.PUBLIC_EXPORT_TERMS; else process.env.PUBLIC_EXPORT_TERMS = prevEnv;
@@ -201,9 +221,9 @@ say(`[1/5] backup: ${bk} (all refs bundled, ${modified.length} uncommitted + ${k
 
 git(repo, ['fetch', '-q', pubDir, 'master']);
 if (git(repo, ['rev-parse', 'FETCH_HEAD']) !== P) die('fetched head is not the public root');
-git(repo, ['branch', `private/${branch}-final`, oldTip]);
+git(repo, ['branch', finalName, oldTip]);
 sqlRun(`INSERT INTO p2p_code_graft (app, commit_sha, extra_parent) VALUES ('${q(slug)}', '${P}', '${oldTip}') ON CONFLICT DO NOTHING`);
-say(`[2/5] public objects fetched; old tip kept as private/${branch}-final; graft row ${P.slice(0, 10)} -> ${oldTip.slice(0, 10)}`);
+say(`[2/5] public objects fetched; old tip kept as ${finalName}; graft row ${P.slice(0, 10)} -> ${oldTip.slice(0, 10)}`);
 
 const restoreFrom = (sub, f) => {
   const src = join(bk, sub, f), dst = join(repo, f);
