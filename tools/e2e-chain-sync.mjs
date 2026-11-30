@@ -161,6 +161,7 @@ async function waitCDP(port, tries = 45) {
 // opts.requireFacebookSha : assert shaBySlug.facebook == that value (app auto-updated).
 // Returns the final observed state (may be partial on timeout — caller asserts).
 async function waitSync(port, target, label, { requireEngineHead = null, requireFacebookSha = null, deadlineMs } = {}) {
+  const requireEngineHeadArg = requireEngineHead;   // 'dev' = follow #1's current head
   const deadline = deadlineMs || (Date.now() + TIMEOUT_S * 1000);
   let last = '', sawPeer = false, bootstrapped = false, staleTimeouts = 0;
   while (Date.now() < deadline) {
@@ -178,11 +179,13 @@ async function waitSync(port, target, label, { requireEngineHead = null, require
       const cur = await readState(port);
       staleTimeouts = 0;
       const eh = requireEngineHead ? await engineHead(port) : null;
+      if (requireEngineHead === 'dev') requireEngineHead = await engineHead(DEV_PORT);   // #1's head NOW, not at preflight
       const fbSha = cur.shaBySlug?.facebook || null;
 
       const appsMatch = JSON.stringify(cur.enabled) === JSON.stringify(target.enabled);
       const rowsOk = target.tables.every((t) => (target.counts[t] || 0) === 0 || (cur.counts[t] || 0) >= target.counts[t] * ROW_THRESHOLD);
       const engineOk = !requireEngineHead || eh === requireEngineHead;
+      if (requireEngineHeadArg === 'dev') requireEngineHead = 'dev';
       const fbShaOk = !requireFacebookSha || fbSha === requireFacebookSha;
 
       const remaining = Math.round((deadline - Date.now()) / 1000);
@@ -244,16 +247,31 @@ async function main() {
   }
 
   // ---- Step 1: #2 consumes #1 ----
-  const p2 = buildPayload(DIST, dev0.displayName, dev0.tables, '2', scoped);
+  // Scoped: #2 is a REAL zip from #1's own builder (window.__buildConsumerZip). Since the trust-group rooms, data moves
+  // only inside a gated room, and a zip gets its own room from the builder. The hand-made bootstrap below has no room,
+  // so #2 saw #1 in the public code room, got the app code and never one data seed (dls=0, runs 11-27 and 11-30).
+  // The zip room is revoked on #1 when the run ends (pass, fail or crash).
+  let p2;
+  if (scoped) {
+    const z = await buildZipFromInstance(DEV_PORT, { source: 'running', scope: { apps: [scoped.app], tables: dev0.tables, trustGroups: false } }, '2', { hostOnly: true, closeAfter: true });
+    const b2 = JSON.parse(readFileSync(join(z.extDir, 'bootstrap.json'), 'utf8'));
+    if (b2.zipGroup?.zipId) DEV_ZIP_LABEL = `zip:${b2.zipGroup.zipId}`;
+    check('#2 zip from #1 has its own zip room and no real trust secrets', !!b2.zipGroup?.zipId && !('trustSecrets' in b2),
+      `zipGroup=${b2.zipGroup?.zipId || 'none'} keys=[${Object.keys(b2)}]`);
+    p2 = { extDir: z.extDir, profileDir: join(dirname(z.extDir), 'profile') };
+  } else {
+    p2 = buildPayload(DIST, dev0.displayName, dev0.tables, '2', scoped);
+  }
   launchInstance(p2.extDir, p2.profileDir, PORT2);
-  if (!await waitCDP(PORT2)) { log('FAIL: #2 CDP never came up'); process.exit(2); }
+  if (!await waitCDP(PORT2)) { log('FAIL: #2 CDP never came up'); return bail(); }
   log('#2 CDP up — waiting for hands-off sync from #1…');
-  const s2 = await waitSync(PORT2, dev0, '2', { requireEngineHead: ENGINE_HEAD_0 });
-  if (!s2) { log('FAIL: #2 never became responsive'); process.exit(2); }
+  const s2 = await waitSync(PORT2, dev0, '2', { requireEngineHead: 'dev' });
+  if (!s2) { log('FAIL: #2 never became responsive'); return bail(); }
   check('#2 enabled apps == #1', JSON.stringify(s2.enabled) === JSON.stringify(dev0.enabled), `[${s2.enabled}] vs [${dev0.enabled}]`);
   check('#2 facebook data ≥ threshold', dev0.tables.every((t) => (dev0.counts[t] || 0) === 0 || (s2.counts[t] || 0) >= dev0.counts[t] * ROW_THRESHOLD),
     dev0.tables.map((t) => `${t}:${s2.counts[t]}/${dev0.counts[t]}`).join(', '));
-  check('#2 engine HEAD == #1', (await engineHead(PORT2)) === ENGINE_HEAD_0, `${String(await engineHead(PORT2)).slice(0, 8)} vs ${String(ENGINE_HEAD_0).slice(0, 8)}`);
+  { const h1 = await engineHead(DEV_PORT), h2 = await engineHead(PORT2);
+    check('#2 engine HEAD == #1 (now)', h2 === h1, `${String(h2).slice(0, 8)} vs ${String(h1).slice(0, 8)} (preflight ${String(ENGINE_HEAD_0).slice(0, 8)})`); }
 
   // ---- Step 2: #3 consumes #2 (transitive) ----
   const state2 = await readState(PORT2);
@@ -278,14 +296,15 @@ async function main() {
     p3 = buildPayload(p2.extDir, state2.displayName, state2.tables, '3');   // #3 loads #2's dist (== #1's), trusts #2
   }
   launchInstance(p3.extDir, p3.profileDir, PORT3);
-  if (!await waitCDP(PORT3)) { log('FAIL: #3 CDP never came up'); process.exit(2); }
+  if (!await waitCDP(PORT3)) { log('FAIL: #3 CDP never came up'); return bail(); }
   log('#3 CDP up — waiting for TRANSITIVE sync from #2…');
-  const s3 = await waitSync(PORT3, { displayName: state2.displayName, enabled: state2.enabled, tables: state2.tables, counts: state2.counts }, '3', { requireEngineHead: ENGINE_HEAD_0 });
-  if (!s3) { log('FAIL: #3 never became responsive'); process.exit(2); }
+  const s3 = await waitSync(PORT3, { displayName: state2.displayName, enabled: state2.enabled, tables: state2.tables, counts: state2.counts }, '3', { requireEngineHead: 'dev' });
+  if (!s3) { log('FAIL: #3 never became responsive'); return bail(); }
   check('#3 enabled apps == #2 (transitive)', JSON.stringify(s3.enabled) === JSON.stringify(state2.enabled), `[${s3.enabled}] vs [${state2.enabled}]`);
-  check('#3 facebook data ≥ threshold (transitive)', state2.tables.every((t) => (state2.counts[t] || 0) === 0 || (s3.counts[t] || 0) >= state2.counts[t] * ROW_THRESHOLD),
+  check('#3 facebook data ≥ threshold (transitive)', dev0.tables.every((t) => !(dev0.counts[t] > 0) || (state2.counts[t] || 0) > 0) && state2.tables.every((t) => (state2.counts[t] || 0) === 0 || (s3.counts[t] || 0) >= state2.counts[t] * ROW_THRESHOLD),
     state2.tables.map((t) => `${t}:${s3.counts[t]}/${state2.counts[t]}`).join(', '));
-  check('#3 engine HEAD == #1 (transitive)', (await engineHead(PORT3)) === ENGINE_HEAD_0, `${String(await engineHead(PORT3)).slice(0, 8)}`);
+  { const h1 = await engineHead(DEV_PORT), h3 = await engineHead(PORT3);
+    check('#3 engine HEAD == #1 (transitive, now)', h3 === h1, `${String(h3).slice(0, 8)} vs ${String(h1).slice(0, 8)}`); }
 
   if (SKIP_UPDATE) {
     finish(results);
@@ -301,7 +320,7 @@ async function main() {
   // miss (installed_sha stayed stale in the first attempt). Push AFTER #1's CDP is back.
   const engGitHead = buildAndCommitEngineDummy(stamp);
   log('waiting for #1 chrome to come back after ./build.sh…');
-  if (!await waitCDP(DEV_PORT, 90)) { log('FAIL: #1 did not come back after build'); process.exit(2); }
+  if (!await waitCDP(DEV_PORT, 90)) { log('FAIL: #1 did not come back after build'); return bail(); }
   await sleep(10000);   // let the worker boot + write running_build
   // NOW push into the live #1 DB store (sets installed_sha=engGitHead) + verify it LANDED.
   log(`./app engine push (#1 back up) — target HEAD ${String(engGitHead).slice(0, 8)}`);
@@ -343,7 +362,7 @@ async function main() {
   const profile4 = join(dirname(ext4), 'profile4');
   mkdirSync(profile4, { recursive: true });
   launchInstance(ext4, profile4, PORT4);
-  if (!await waitCDP(PORT4)) { log('FAIL: #4 CDP never came up'); process.exit(2); }
+  if (!await waitCDP(PORT4)) { log('FAIL: #4 CDP never came up'); return bail(); }
   await sleep(8000);
   const build4 = await runningBuild(PORT4, 60000);
   check('#4 running engine == #1 new build (buildless self-update)', build4 && build4 === DEV_BUILD_1, `#4 running_build=${build4} vs #1 new=${DEV_BUILD_1}`);
@@ -357,7 +376,16 @@ async function main() {
   finish(results);
 }
 
-function finish(results) {
+let DEV_ZIP_LABEL = null;   // the zip room this run created on #1; removed before exit
+async function revokeDevZip() {
+  if (!DEV_ZIP_LABEL) return;
+  const label = DEV_ZIP_LABEL; DEV_ZIP_LABEL = null;
+  const r = await sendMsg(DEV_PORT, { type: 'p2p:remove-trust-secret', label }).catch((e) => ({ error: e.message }));
+  log(`revoked the run's zip room on #1 (${label}): ${r?.error ? 'FAILED ' + r.error : 'ok'}`);
+}
+async function bail(code = 2) { await revokeDevZip(); cleanup(); process.exit(code); }
+async function finish(results) {
+  await revokeDevZip();
   const allPass = results.every((r) => r.ok);
   log('');
   log(`CHAIN E2E RESULT: ${allPass ? 'PASS ✅' : 'FAIL ❌'}  (${results.filter((r) => r.ok).length}/${results.length} checks)`);
@@ -413,19 +441,27 @@ function pushFacebookDummyCommit(stamp) {
 
 // Produce a consumer zip from a running instance over CDP (window.__buildConsumerZip on host.html),
 // write it to disk, unzip into an ext dir. Returns { sha, extDir }.
-async function buildZipFromInstance(port, opts = {}, tag = 'zip') {
-  let ws = await pickDashTarget(port);
+async function buildZipFromInstance(port, opts = {}, tag = 'zip', { hostOnly = false, closeAfter = false } = {}) {
+  // hostOnly: only an engine host.html tab will do (on #1 other extension pages exist; __buildConsumerZip lives on host.html).
+  // closeAfter: close the host.html tab this function opened (on #1, a dashboard tab left open costs DB reads).
+  const hostTarget = async () => ((await fetch(`http://127.0.0.1:${port}/json`).then((r) => r.json()).catch(() => [])) || [])
+    .find((t) => (t.url || '').includes('/src/dashboard-host/host.html'));
+  let opened = null;
+  let ws = hostOnly ? (await hostTarget())?.webSocketDebuggerUrl : await pickDashTarget(port);
   if (!ws) {
     // A fresh consumer opens no dashboard tab: open host.html ourselves (extension id from its service worker).
     const list = await fetch(`http://127.0.0.1:${port}/json`).then((r) => r.json()).catch(() => []);
-    const extId = (list.find((t) => (t.url || '').startsWith('chrome-extension://')) || {}).url?.split('/')[2];
+    const extId = (list.find((t) => /^chrome-extension:\/\/[a-p]{32}\/src\//.test(t.url || '')) || {}).url?.split('/')[2];
     if (extId) {
-      await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(`chrome-extension://${extId}/src/dashboard-host/host.html`)}`, { method: 'PUT' }).catch(() => null);
-      for (let i = 0; i < 10 && !ws; i++) { await sleep(1500); ws = await pickDashTarget(port); }
+      opened = await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(`chrome-extension://${extId}/src/dashboard-host/host.html`)}`, { method: 'PUT' }).then((r) => r.json()).catch(() => null);
+      for (let i = 0; i < 10 && !ws; i++) { await sleep(1500); ws = hostOnly ? (await hostTarget())?.webSocketDebuggerUrl : await pickDashTarget(port); }
+      // the builder is installed after the page's boot: wait for it
+      for (let i = 0; ws && i < 20; i++) { if (await evalOnTarget(ws, `typeof window.__buildConsumerZip === 'function'`, 10000).catch(() => false)) break; await sleep(1500); }
     }
   }
   if (!ws) throw new Error(`no host.html target on port ${port} for zip production`);
   const r = await evalOnTarget(ws, `(async()=>{ try { const z = await window.__buildConsumerZip(${JSON.stringify(opts)}); return JSON.stringify({sha:z.sha, b64:z.b64}); } catch(e){ return JSON.stringify({__err:String(e)}); } })()`, 120000);
+  if (closeAfter && opened?.id) await fetch(`http://127.0.0.1:${port}/json/close/${opened.id}`).catch(() => null);
   const parsed = JSON.parse(r);
   if (parsed.__err) throw new Error('zip production failed: ' + parsed.__err);
   const wd = mkdtempSync(join(tmpdir(), `chain-${tag}-`));
@@ -439,4 +475,6 @@ async function buildZipFromInstance(port, opts = {}, tag = 'zip') {
   return { sha: parsed.sha, extDir };
 }
 
-main().catch((e) => { log('FATAL:', e.stack || e.message); cleanup(); process.exit(2); });
+main().catch(async (e) => { log('FATAL:', e.stack || e.message); await bail(2); });
+process.removeAllListeners('SIGINT');
+process.on('SIGINT', () => { bail(130); });
