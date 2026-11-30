@@ -1,36 +1,35 @@
 <script>
-  // Engine dashboard SHELL. Top header: app switcher + engine-global tabs. Body: either an
-  // engine-global view (rendered here) or the selected app's dashboard (in the sandboxed
-  // iframe, loaded from its DB package via the broker). App dashboards keep their OWN
-  // sub-nav beneath this engine header.
+  // Engine dashboard SHELL (#431 step 1, doc:ext-ui-review). ONE navigation model: a SCOPE switch (Engine, or one
+  // app) and the SAME six screen kinds at every scope (Overview, Data, Targets, P2P, Config, Logs), plus engine-only
+  // TOOLS (Apps, DB, Assistant). URL: #/?scope=engine|<slug>&tab=<kind>, or #/?tool=<id>. The old #/?eview=… and
+  // #/?app=… links are rewritten on load (legacyRoute), so bookmarks keep working.
+  // Step 1 mounts the EXISTING views under their new places; later steps replace them one screen kind at a time.
+  // An app's own dashboard (sandboxed iframe, loaded from its DB package via the broker) is its Overview for now.
   import { onMount } from 'svelte';
-  import { query } from '../db/api.js';
+  import { query, snapTablesByApp } from '../db/api.js';
   import LogsView from './views/LogsView.svelte';
   import DbInfo from './views/DbInfo.svelte';
-  import SqlConsole from './views/SqlConsole.svelte';
   import AppsView from './views/AppsView.svelte';
-  import NetworkView from './views/NetworkView.svelte';
   import SnapshotsView from './views/SnapshotsView.svelte';
-  import SyncView from './views/SyncView.svelte';
-  import ConfigView from './views/ConfigView.svelte';
+  import ConfigTab from './views/ConfigTab.svelte';
   import LlmView from './views/LlmView.svelte';
 
-  // Engine-global tabs (rendered by the shell itself).
-  const ENGINE_TABS = [
-    { id: 'snapshots', label: 'Snapshots' },   // ALL apps' snapshot tables + P2P exchange
-    { id: 'network',   label: 'Network' },
-    { id: 'sync',      label: 'Export' },       // incremental push to PostgREST remotes
-    { id: 'config',    label: 'Config' },       // engine + app config export/import (JSON)
-    // Assistant HIDDEN from the header (2026-08-09, user request) — the view still exists and is
-    // reachable by hash (#/?eview=llm); only the tab is gone. Restore the entry to bring it back.
-    // { id: 'llm',       label: 'Assistant' },
-    { id: 'logs',      label: 'Logs' },
-    // DB is now a CONTAINER: Info / SQL / Retire live inside it as sub-tabs (see DbInfo.svelte).
-    // `sql` is no longer a top-level tab — it moved under DB. The 'sql' eview id still resolves
-    // (deep links and the app-view hint below keep working); it just opens DB on its SQL tab.
-    { id: 'db',        label: 'DB' },
-    { id: 'apps',      label: 'Apps' },
+  const KINDS = [
+    { id: 'overview', label: 'Overview' },
+    { id: 'data',     label: 'Data' },       // snapshot tables: run, dump/analyze/ingest (Snapshots' first four sub-tabs)
+    { id: 'targets',  label: 'Targets' },
+    { id: 'p2p',      label: 'P2P' },        // peers, seeds, downloads (Snapshots → Network)
+    { id: 'config',   label: 'Config' },     // export/import + remotes (the old Config and Export tabs)
+    { id: 'logs',     label: 'Logs' },
   ];
+  const KIND_IDS = KINDS.map((k) => k.id);
+  const TOOLS = [
+    { id: 'apps',      label: 'Apps' },
+    { id: 'db',        label: 'DB' },        // Info / SQL / HTTP-log retire (DbInfo sub-tabs)
+    { id: 'assistant', label: 'Assistant' }, // local-LLM chat (the maintainer, 11-29: keep, under Tools)
+  ];
+  const TOOL_IDS = TOOLS.map((t) => t.id);
+  const DATA_SUBTABS = ['snapshot', 'dump', 'analyze', 'ingest'];
 
   // ENGINE UPDATE BADGE. MV3 forbids an extension updating itself, so a stale install stays stale
   // until the user re-installs by hand. The Apps view carries the full banner + instructions; this
@@ -52,22 +51,59 @@
   }
 
   let apps = $state([]);          // [{slug, hasDashboard}]
-  let active = $state(getHash()); // { kind:'app'|'engine', id }
+  let prefixOf = $state({});      // app slug -> table prefix (from snap:tables), for app-scoped Data / P2P
+  let active = $state(getHash()); // { kind:'tab', scope:'engine'|<slug>, tab } | { kind:'tool', id }
   let iframeEl = $state(null);
   let dashError = $state(null);
 
   // Reserved top-level hash keys the host owns; everything else is the ACTIVE APP's own UI substate
   // (e.g. whatsapp's selected chat + search filters), which we persist in the SAME hash so it
-  // survives a full page reload and hand back to the app on init.
-  const HOST_KEYS = new Set(['app', 'eview']);
+  // survives a full page reload and hand back to the app on init. `app`/`eview` are the pre-#431 keys, still reserved
+  // so a legacy link is never mistaken for app substate.
+  const HOST_KEYS = new Set(['scope', 'tab', 'tool', 'app', 'eview']);
   function hashParams() { return new URLSearchParams((location.hash || '').replace(/^#\/?\??/, '')); }
+
+  // OLD LINKS -> NEW PLACES (doc:ext-ui-review section 3). Returns the rewritten params, or null when the hash has no
+  // legacy key. Keys the old views own (stab, dbtab, sr, cmode, app substate…) are kept.
+  function legacyRoute(h) {
+    if (!h.has('app') && !h.has('eview')) return null;
+    const out = new URLSearchParams();
+    const app = h.get('app'), v = h.get('eview');
+    const rest = [...h.entries()].filter(([k]) => k !== 'app' && k !== 'eview');
+    if (app) { out.set('scope', app); out.set('tab', 'overview'); }
+    else if (v === 'snapshots') { out.set('scope', 'engine'); out.set('tab', DATA_SUBTABS.includes(h.get('stab')) ? 'data' : 'p2p'); }
+    else if (v === 'network') { out.set('scope', 'engine'); out.set('tab', 'p2p'); }
+    else if (v === 'sync') { out.set('scope', 'engine'); out.set('tab', 'config'); out.set('ctab', 'remotes'); }
+    else if (v === 'config') { out.set('scope', 'engine'); out.set('tab', 'config'); }
+    else if (v === 'logs') { out.set('scope', 'engine'); out.set('tab', 'logs'); }
+    else if (v === 'db') out.set('tool', 'db');
+    else if (v === 'sql') { out.set('tool', 'db'); if (!h.has('dbtab')) out.set('dbtab', 'sql'); }
+    else if (v === 'apps') out.set('tool', 'apps');
+    else if (v === 'llm') out.set('tool', 'assistant');
+    else { out.set('scope', 'engine'); out.set('tab', 'overview'); }
+    for (const [k, val] of rest) if (!out.has(k)) out.set(k, val);
+    return out;
+  }
+  // Rewrite a legacy hash in place (replace: the old URL is not a separate place to come Back to).
+  function upgradeLegacyHash() {
+    const next = legacyRoute(hashParams());
+    if (next) history.replaceState(null, '', location.href.split('#')[0] + '#/?' + next.toString());
+  }
   function getHash() {
+    upgradeLegacyHash();
     const h = hashParams();
-    const app = h.get('app'); const view = h.get('eview');
-    if (app) return { kind: 'app', id: app };
-    if (view) return { kind: 'engine', id: view };
+    const tool = h.get('tool'), scope = h.get('scope');
+    if (tool && TOOL_IDS.includes(tool)) return { kind: 'tool', id: tool };
+    if (scope) return { kind: 'tab', scope, tab: KIND_IDS.includes(h.get('tab')) ? h.get('tab') : 'overview' };
     return null;   // resolved after apps load
   }
+  // The route's own part of the hash, for writers that rebuild the rest.
+  function routeBase(a) {
+    if (!a) return '';
+    return a.kind === 'tool' ? 'tool=' + a.id : 'scope=' + encodeURIComponent(a.scope) + '&tab=' + a.tab;
+  }
+  // The app whose dashboard iframe is on screen: an app scope on its Overview.
+  const appOnScreen = (a) => (a?.kind === 'tab' && a.scope !== 'engine' && a.tab === 'overview') ? a.scope : null;
   // The active app's substate = every hash param that isn't a host key, as a plain object.
   function getAppState() {
     const out = {};
@@ -75,8 +111,7 @@
     return out;
   }
   function setHash(a) {
-    if (a.kind === 'app') location.hash = '#/?app=' + a.id;
-    else location.hash = '#/?eview=' + a.id;
+    location.hash = '#/?' + routeBase(a);
   }
   // Keys whose change is a real NAVIGATION (a new place → deserves a browser history entry so Back
   // returns here). Everything else (search text, filter toggles) is INCIDENTAL state that should NOT
@@ -99,7 +134,7 @@
     for (const k of [...h.keys()]) if (!HOST_KEYS.has(k)) h.delete(k);   // clear old app substate
     for (const [k, v] of Object.entries(state || {})) if (v != null && v !== '') h.set(k, v);
     const activeNow = getHash();
-    const base = activeNow ? (activeNow.kind === 'app' ? 'app=' + activeNow.id : 'eview=' + activeNow.id) : '';
+    const base = routeBase(activeNow);
     const rest = [...h.entries()].filter(([k]) => !HOST_KEYS.has(k)).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
     const nextHash = '#/?' + [base, rest].filter(Boolean).join('&');
     if (nextHash === location.hash) return;
@@ -194,8 +229,8 @@
         // only, from the given state's simple values, so the message can only point at this dashboard.
         try {
           const activeNow = getHash();
-          if (activeNow?.kind === 'app') {
-            const q = new URLSearchParams({ app: activeNow.id });
+          if (appOnScreen(activeNow)) {
+            const q = new URLSearchParams({ scope: activeNow.scope, tab: 'overview' });
             for (const [k, v] of Object.entries(d.state || {})) if (!HOST_KEYS.has(k) && v != null && v !== '' && typeof v !== 'object') q.set(k, String(v));
             const url = location.href.split('#')[0] + '#/?' + q.toString();
             if (globalThis.chrome?.tabs?.create) chrome.tabs.create({ url, active: false });
@@ -246,7 +281,7 @@
         // Replace only if changed (stable identity avoids needless iframe churn).
         if (next.map(a => a.slug).join(',') !== apps.map(a => a.slug).join(',')) {
           apps = next;
-          if (!active || (active.kind === 'engine' && active.id === 'apps' && apps.length)) {
+          if (!active || (active.kind === 'tool' && active.id === 'apps' && apps.length && !hashParams().has('tool'))) {
             active = getHash() || defaultActive();
           }
         }
@@ -279,6 +314,7 @@
     window.addEventListener('hashchange', () => { active = getHash() || defaultActive(); });
     window.addEventListener('popstate', onPopState);   // browser Back/Forward through our pushState entries
     await loadApps();
+    loadPrefixes();
     // Check once on mount, then hourly: the engine sha only changes on a push/pull, so polling hard
     // would be pure load on the shared SQLite connection for a value that moves a few times a day.
     checkEngineUpdate();
@@ -296,8 +332,30 @@
   });
 
   function defaultActive() {
-    // default: first app if any, else the engine Apps view
-    return apps.length ? { kind: 'app', id: apps[0].slug } : { kind: 'engine', id: 'apps' };
+    // default: the first app's Overview if any, else the Apps tool (install an app first)
+    return apps.length ? { kind: 'tab', scope: apps[0].slug, tab: 'overview' } : { kind: 'tool', id: 'apps' };
+  }
+
+  // App slug -> table prefix, for the app-scoped Data and P2P tabs (SnapshotsView filters by prefix). One snap:tables
+  // read (manifest-derived, no table scan); retried once later in case the worker wasn't ready.
+  async function loadPrefixes() {
+    for (let i = 0; i < 2; i++) {
+      try {
+        const m = {};
+        for (const g of await snapTablesByApp()) if (g.app) m[g.app] = g.prefix || '';
+        if (Object.keys(m).length) { prefixOf = m; return; }
+      } catch { /* worker not ready */ }
+      await new Promise((r) => setTimeout(r, 5000));
+    }
+  }
+  // Pick a scope, keeping the current screen kind (on P2P, picking Instagram shows Instagram's P2P).
+  function pickScope(scope) {
+    const tab = active?.kind === 'tab' ? active.tab : 'overview';
+    pick({ kind: 'tab', scope, tab });
+  }
+  function pickTab(tab) {
+    const scope = active?.kind === 'tab' ? active.scope : 'engine';
+    pick({ kind: 'tab', scope, tab });
   }
 
   // When the active app changes, (re)load its dashboard bundle. The sandbox iframe is
@@ -305,10 +363,13 @@
   let lastAppLoaded = null;
   let dashReloadNonce = $state(0);      // bump → remounts the iframe (fresh sandbox → re-eval new bundle)
   $effect(() => {
-    if (active?.kind === 'app' && active.id !== lastAppLoaded) {
-      lastAppLoaded = active.id;
+    const slug = appOnScreen(active);
+    if (slug && slug !== lastAppLoaded) {
+      lastAppLoaded = slug;
       // give the keyed iframe a tick to mount before init
-      setTimeout(() => loadAppDashboard(active.id), 0);
+      setTimeout(() => loadAppDashboard(slug), 0);
+    } else if (!slug) {
+      lastAppLoaded = null;   // the iframe unmounted; coming back to this Overview must load it again
     }
   });
 
@@ -318,17 +379,18 @@
   // reload, no engine restart. Cheap (one summary query); harmless in production (sha rarely changes).
   let lastDashSha = null;
   async function pollDashHotReload() {
-    if (active?.kind !== 'app' || !active.id) { lastDashSha = null; return; }
+    const slug = appOnScreen(active);
+    if (!slug) { lastDashSha = null; return; }
     try {
       const res = await chrome.runtime.sendMessage({ type: 'scraper:list-summaries' });
-      const me = (res?.scrapers || []).find(s => s.slug === active.id);
+      const me = (res?.scrapers || []).find(s => s.slug === slug);
       const sha = me?.installedHead || me?.head || null;   // head is the advertised master (#20/5), not what runs
       if (sha == null) return;
       if (lastDashSha == null) { lastDashSha = sha; return; }   // first observation: baseline, don't reload
       if (sha !== lastDashSha) {
         lastDashSha = sha;
         dashReloadNonce++;                                      // remount iframe
-        setTimeout(() => loadAppDashboard(active.id), 0);       // re-fetch the new bundle after remount
+        setTimeout(() => loadAppDashboard(slug), 0);            // re-fetch the new bundle after remount
       }
     } catch { /* worker busy — try next tick */ }
   }
@@ -339,50 +401,78 @@
 <div class="shell">
   <header class="engine-header">
     <span class="brand" title="engine">◆</span>
-    <div class="apps">
+    <div class="scopes">
+      <button class="tab" class:active={active?.kind === 'tab' && active.scope === 'engine'} onclick={() => pickScope('engine')}>Engine</button>
+      <span class="divider"></span>
       {#each apps as a (a.slug)}
-        <button class="tab" class:active={active?.kind === 'app' && active.id === a.slug}
-          onclick={() => pick({ kind: 'app', id: a.slug })}>{a.slug}</button>
+        <button class="tab app" class:active={active?.kind === 'tab' && active.scope === a.slug}
+          onclick={() => pickScope(a.slug)}>{a.slug}</button>
       {/each}
       {#if apps.length === 0}<span class="hint">no enabled app</span>{/if}
     </div>
     <span class="sep"></span>
-    <div class="engine-tabs">
-      {#each ENGINE_TABS as t (t.id)}
-        <button class="tab" class:active={active?.kind === 'engine' && active.id === t.id}
-          onclick={() => pick({ kind: 'engine', id: t.id })}>{t.label}{#if t.id === 'apps' && engineUpdate}<span class="updot" title="A newer version of the extension is available — open Apps for the update instructions">●</span>{/if}</button>
+    <div class="kinds">
+      {#each KINDS as k (k.id)}
+        <button class="tab" class:active={active?.kind === 'tab' && active.tab === k.id} onclick={() => pickTab(k.id)}>{k.label}</button>
+      {/each}
+    </div>
+    <div class="tools" title="Engine tools">
+      {#each TOOLS as t (t.id)}
+        <button class="tab tool" class:active={active?.kind === 'tool' && active.id === t.id}
+          onclick={() => pick({ kind: 'tool', id: t.id })}>{t.label}{#if t.id === 'apps' && engineUpdate}<span class="updot" title="A newer version of the extension is available — open Apps for the update instructions">●</span>{/if}</button>
       {/each}
     </div>
   </header>
 
   <main>
-    {#if active?.kind === 'app'}
-      {#if dashError}
-        <!-- The selected app ships no dashboard (or it failed to load). Show a placeholder
-             instead of an iframe — a stale iframe would keep rendering the PREVIOUS app's UI
-             (e.g. yad2's seeds under the Facebook tab). Point the user at the engine-global
-             views, which show this app's data scoped correctly. -->
-        <div class="no-dash">
-          <p><strong>{active.id}</strong> ships no dashboard UI.</p>
-          <p>Use the engine views above — <button class="link" onclick={() => pick({ kind: 'engine', id: 'snapshots' })}>Snapshots</button>,
-             <button class="link" onclick={() => pick({ kind: 'engine', id: 'sql' })}>SQL</button>,
-             <button class="link" onclick={() => pick({ kind: 'engine', id: 'db' })}>DB</button> — they show this app's tables scoped to it.</p>
-        </div>
-      {:else}
-        {#key active.id + ':' + dashReloadNonce}
-          <iframe bind:this={iframeEl} title="app dashboard" src="sandbox.html" class="app-frame"></iframe>
-        {/key}
-      {/if}
-    {:else if active?.kind === 'engine'}
-      {#if active.id === 'snapshots'}<SnapshotsView scope="engine" />
-      {:else if active.id === 'network'}<NetworkView />
-      {:else if active.id === 'sync'}<SyncView />
-      {:else if active.id === 'config'}<ConfigView />
-      {:else if active.id === 'llm'}<LlmView />
-      {:else if active.id === 'sql'}<DbInfo initialTab="sql" />
-      {:else if active.id === 'logs'}<LogsView />
+    {#if active?.kind === 'tool'}
+      {#if active.id === 'apps'}<AppsView />
       {:else if active.id === 'db'}<DbInfo />
-      {:else if active.id === 'apps'}<AppsView />{/if}
+      {:else if active.id === 'assistant'}<LlmView />{/if}
+    {:else if active?.kind === 'tab' && active.scope === 'engine'}
+      {#if active.tab === 'overview' || active.tab === 'targets'}
+        <!-- Step 1: no engine-wide Overview / Targets screen yet (steps 5 and 4). Each app's targets and status are on
+             its own Overview for now. -->
+        <div class="pending-kind">
+          <h2>{active.tab === 'overview' ? 'Overview' : 'Targets'} (all apps)</h2>
+          <p>The engine-wide {active.tab === 'overview' ? 'overview' : 'targets and queues'} screen comes in a later step. For now, each app's {active.tab === 'overview' ? 'status' : 'targets and queues'} are on its own Overview:</p>
+          <ul>{#each apps as a (a.slug)}<li><button class="link" onclick={() => pick({ kind: 'tab', scope: a.slug, tab: 'overview' })}>{a.slug}</button></li>{/each}</ul>
+        </div>
+      {:else if active.tab === 'data'}<SnapshotsView scope="engine" only={DATA_SUBTABS} />
+      {:else if active.tab === 'p2p'}<SnapshotsView scope="engine" only={['network']} />
+      {:else if active.tab === 'config'}<ConfigTab />
+      {:else if active.tab === 'logs'}<LogsView />{/if}
+    {:else if active?.kind === 'tab'}
+      {#if active.tab === 'overview'}
+        {#if dashError}
+          <!-- The selected app ships no dashboard (or it failed to load). Show a placeholder
+               instead of an iframe — a stale iframe would keep rendering the PREVIOUS app's UI
+               (e.g. yad2's seeds under the Facebook tab). -->
+          <div class="no-dash">
+            <p><strong>{active.scope}</strong> ships no dashboard UI.</p>
+            <p>Its tables are on <button class="link" onclick={() => pickTab('data')}>Data</button> and its seeds on
+               <button class="link" onclick={() => pickTab('p2p')}>P2P</button>, scoped to this app.</p>
+          </div>
+        {:else}
+          {#key active.scope + ':' + dashReloadNonce}
+            <iframe bind:this={iframeEl} title="app dashboard" src="sandbox.html" class="app-frame"></iframe>
+          {/key}
+        {/if}
+      {:else if (active.tab === 'data' || active.tab === 'p2p') && prefixOf[active.scope] == null}
+        <div class="pending-kind"><p>Loading {active.scope}'s tables…</p></div>
+      {:else if active.tab === 'data'}
+        {#key active.scope}<SnapshotsView scope={prefixOf[active.scope]} only={DATA_SUBTABS} />{/key}
+      {:else if active.tab === 'p2p'}
+        {#key active.scope}<SnapshotsView scope={prefixOf[active.scope]} only={['network']} />{/key}
+      {:else}
+        <!-- Step 1: Targets / Config / Logs per app come in later steps (4 and 6). -->
+        <div class="pending-kind">
+          <h2>{KINDS.find((k) => k.id === active.tab)?.label} ({active.scope})</h2>
+          <p>This screen kind isn't split out per app yet. {active.tab === 'targets' ? `${active.scope}'s targets and queues are on its` : 'For now see'}
+             <button class="link" onclick={() => pickTab('overview')}>Overview</button>{active.tab === 'targets' ? '.' : ', or the engine-wide'}
+             {#if active.tab !== 'targets'}<button class="link" onclick={() => pickScope('engine')}>{KINDS.find((k) => k.id === active.tab)?.label}</button>.{/if}</p>
+        </div>
+      {/if}
     {/if}
   </main>
 </div>
@@ -397,18 +487,24 @@
   .engine-header { display: flex; align-items: center; gap: 6px; padding: 6px 10px;
     background: #1e1e2e; color: #cdd6f4; flex: none; }
   .brand { font-size: 16px; color: #89b4fa; }
-  .apps, .engine-tabs { display: flex; gap: 4px; }
+  .scopes, .kinds, .tools { display: flex; gap: 4px; align-items: center; }
+  .tools { margin-left: 10px; padding-left: 10px; border-left: 1px solid #45475a; }
+  .tool { font-size: 12px; color: #a6adc8; }
+  .divider { width: 1px; height: 18px; background: #45475a; margin: 0 4px; }
   .sep { flex: 1; }
   .tab { background: transparent; border: 1px solid transparent; color: #cdd6f4;
     padding: 4px 10px; border-radius: 5px; cursor: pointer; font-size: 13px; }
   .tab:hover { background: #313244; }
   .tab.active { background: #89b4fa; color: #1e1e2e; font-weight: 600; }
-  .apps .tab { text-transform: capitalize; }
+  .scopes .app { text-transform: capitalize; }
   .hint { color: #6c7086; font-size: 12px; padding: 4px; }
   main { flex: 1; overflow: auto; }
   .app-frame { border: 0; width: 100%; height: 100%; display: block; }
   .err { color: #f38ba8; padding: 16px; }
   .no-dash { padding: 32px; color: #a6adc8; line-height: 1.6; }
   .no-dash strong { color: #cdd6f4; }
-  .no-dash .link { background: none; border: 0; color: #89b4fa; cursor: pointer; padding: 0; font: inherit; text-decoration: underline; }
+  .no-dash .link, .pending-kind .link { background: none; border: 0; color: #1a73e8; cursor: pointer; padding: 0; font: inherit; text-decoration: underline; }
+  .no-dash .link { color: #89b4fa; }
+  .pending-kind { padding: 24px 32px; color: #444; line-height: 1.6; max-width: 760px; }
+  .pending-kind h2 { font-size: 18px; margin: 0 0 8px; text-transform: capitalize; }
 </style>

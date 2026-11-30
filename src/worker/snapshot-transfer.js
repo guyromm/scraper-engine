@@ -391,7 +391,32 @@ async function forEachJsonlRow(buf, onRow, yieldFn) {
 // independent of snapshot/collector (the real DB-slow root cause). Cache the count and only re-COUNT
 // a table when its snaptbl_ver counter changed (bumped in snapshot.js whenever the table grows),
 // so an unchanged table costs one cheap _meta lookup instead of a full scan.
+// A CHANGED table is counted INCREMENTALLY (2026-11-29): snapshot tables are append-only, so the count is the last count
+// plus the rows above the last counted rowid (a rowid seek). The full COUNT(*) re-ran on every change of every big table
+// (8-14 s each on the yad2 real-estate tables, several times an hour while P2P ingests) and on every restart, since the
+// cache lived only in memory. {rows, maxRowid} is now kept in _meta ('snaptbl_count:<table>'), so a full count runs once
+// per table per DB, and again only if the table shrank below the counted rowid (rebuilt or rows deleted by hand).
 const _catalogCountCache = new Map();   // name → { rows, ver }
+
+async function catalogRowCount(db, name) {
+  const key = `snaptbl_count:${name}`;
+  let prev = null;
+  try { prev = JSON.parse((await db.query(`SELECT value FROM _meta WHERE key = $1`, [key])).rows[0]?.value || 'null'); } catch {}
+  const top = Number((await db.query(`SELECT MAX(rowid) AS m FROM "${name}"`)).rows[0]?.m) || 0;
+  let rows;
+  if (prev && Number.isFinite(prev.rows) && Number.isFinite(prev.maxRowid) && top >= prev.maxRowid) {
+    rows = prev.rows + (top > prev.maxRowid
+      ? Number((await db.query(`SELECT COUNT(*) AS c FROM "${name}" WHERE rowid > $1`, [prev.maxRowid])).rows[0]?.c) || 0
+      : 0);
+  } else {
+    rows = Number((await db.query(`SELECT COUNT(*) AS c FROM "${name}"`)).rows[0]?.c) || 0;
+  }
+  try {
+    await db.query(`INSERT INTO _meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+      [key, JSON.stringify({ rows, maxRowid: top })]);
+  } catch { /* best effort: the next catalog counts incrementally from the last stored value, or fully */ }
+  return rows;
+}
 
 async function tableVersion(db, name) {
   try {
@@ -417,8 +442,7 @@ export async function snapshotCatalog(db) {
       rows = cached.rows;                       // unchanged since last catalog → reuse (no scan)
     } else {
       try {
-        const r = await db.query(`SELECT COUNT(*) AS c FROM "${name}"`);
-        rows = Number(r.rows[0]?.c) || 0;
+        rows = await catalogRowCount(db, name);
       } catch {
         _catalogCountCache.delete(name);
         continue;  // table missing

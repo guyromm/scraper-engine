@@ -610,6 +610,38 @@ const rangeStaged = new Set();
 const rangeAttempted = new Map();   // infohash (or peerId:seedId while unknown) → ms of the last download dispatch
 const rangeWarmAsked = new Map();   // same key → ms of the last 'seedwant' (its own clock: the pull right after is not throttled)
 let rangeWarmWanted = [];           // cold closed ranges the last queue pass wants served ([{peerId, seed}], CL-9)
+// RANGE WAIT REPORT (#20, 2026-11-30). A closed range that the queue keeps leaving out (table busy, retry clock, cold,
+// its ids pair not analysed, or queued behind full lanes) used to leave no trace, so a delta that landed 2 h late could
+// not be explained from the downloader side. Each pass records why every waiting range waits; every RANGE_WAIT_LOG_MS
+// one line per table names the ranges that have waited at least RANGE_WAIT_MIN_MS, with their reason and age.
+const rangeWait = new Map();        // infohash (or peerId:seedId) → { peerId, table, flavor, lo, hi, since, reason }
+const RANGE_WAIT_MIN_MS = 30 * 60 * 1000, RANGE_WAIT_LOG_MS = 10 * 60 * 1000;
+let _rangeWaitLoggedAt = 0;
+function noteRangeWaits(entries, now) {
+  const live = new Set();
+  for (const { peerId, seed: s, reason } of entries) {
+    // Only peers we auto-pull from: an untrusted peer's ranges wait by design (manual pull only).
+    if (!isPeerWideWhitelisted(peerId) && !zipDataInFrom(peerId, tableToApp.get(s.table))) continue;
+    const key = s.infohash || `${peerId}:${s.id}`;
+    live.add(key);
+    const w = rangeWait.get(key);
+    if (w) w.reason = reason;
+    else rangeWait.set(key, { peerId, table: s.table, flavor: s.flavor, lo: s.lo, hi: s.hi, since: now, reason });
+  }
+  for (const k of rangeWait.keys()) if (!live.has(k)) rangeWait.delete(k);   // done, analysed, dispatched or gone
+  if (now - _rangeWaitLoggedAt < RANGE_WAIT_LOG_MS) return;
+  _rangeWaitLoggedAt = now;
+  const byTable = new Map();
+  for (const w of rangeWait.values()) if (now - w.since >= RANGE_WAIT_MIN_MS) {
+    if (!byTable.has(w.table)) byTable.set(w.table, []);
+    byTable.get(w.table).push(w);
+  }
+  for (const [table, ws] of byTable) {
+    ws.sort((a, b) => a.since - b.since);
+    const parts = ws.slice(0, 6).map((w) => `${w.flavor} [${w.lo}..${w.hi}] from ${peerLabel(w.peerId)}: ${w.reason}, ${Math.round((now - w.since) / 60000)} min`);
+    persistP2p('info', `range wait ${shortTable(table)}: ${ws.length} range(s) waiting >= ${RANGE_WAIT_MIN_MS / 60000} min; ${parts.join('; ')}${ws.length > 6 ? '; ...' : ''}`);
+  }
+}
 const lastAttemptTF = new Map();             // table:flavor → ms of last auto-download dispatch.
                                              // Rate-limits retries INCLUDING failed/timed-out analyses,
                                              // and survives invalidateStalePeerAnalysis (which clears
@@ -3903,8 +3935,19 @@ function computeDownloadQueue() {
     tableCfg: getTableDlConfig, nowMs: now });
   rangeWarmWanted = sel.warm;
   const backedOff = (c) => !c.boosted && (noDataStreak.get(String(c.seed.infohash || magnetInfoHash(c.seed.magnet) || '').toLowerCase())?.until || 0) > now;
-  return candidates.filter((c) => !backedOff(c)).concat(sel.candidates.filter((c) => !activeDownloads.has(c.dlKey) && !autoDlLane.has(c.dlKey)
-    && !ownIH.has(String(c.seed.infohash || magnetInfoHash(c.seed.magnet) || '').toLowerCase()) && !backedOff(c)));
+  // Why each closed range is not starting now (the selector's skips, then the filters below). A range that passes all of
+  // them is 'queued': it starts unless both lanes are full, so one still waiting a pass later is held by the lanes.
+  const isDownloading = (peerId, seed) => activeDownloads.has(`${peerId}:${seed.id}`) || autoDlLane.has(`${peerId}:${seed.id}`);
+  const waits = (sel.skipped || []).filter((w) => !isDownloading(w.peerId, w.seed));   // a running pull is on the retry clock, not waiting
+  const rangeCands = sel.candidates.filter((c) => {
+    const ih = String(c.seed.infohash || magnetInfoHash(c.seed.magnet) || '').toLowerCase();
+    const why = isDownloading(c.peerId, c.seed) ? 'downloading'
+      : ownIH.has(ih) ? 'own-seed' : backedOff(c) ? 'no-data-backoff' : null;
+    if (why !== 'downloading' && why !== 'own-seed') waits.push({ peerId: c.peerId, seed: c.seed, reason: why || 'queued' });
+    return !why;
+  });
+  noteRangeWaits(waits, now);
+  return candidates.filter((c) => !backedOff(c)).concat(rangeCands);
 }
 
 // One timed-out attempt: no new bytes grows the infohash's backoff, any progress clears it (see NO_DATA_BACKOFF_MAX_MS).

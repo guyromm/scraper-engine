@@ -9,10 +9,11 @@
 // dashboards run in a sandboxed iframe, cannot touch the hash, and must use the host's
 // `chrome.appState` bridge instead — do not use this file there.
 //
-// Hash shape is `#/?eview=db&dbtab=retire`. Host keys (`app`, `eview`) are never touched here; each
-// view namespaces its own key (`dbtab`, `logtab`, …) so two views can't collide.
+// Hash shape is `#/?tool=db&dbtab=retire` or `#/?scope=engine&tab=config&ctab=remotes` (#431). Host keys (`scope`,
+// `tab`, `tool`, and the legacy `app`/`eview`) are never touched here; each view namespaces its own key (`dbtab`,
+// `ctab`, …) so two views can't collide.
 
-const HOST_KEYS = new Set(['app', 'eview']);
+const HOST_KEYS = new Set(['scope', 'tab', 'tool', 'app', 'eview']);
 
 function params() {
   return new URLSearchParams((location.hash || '').replace(/^#\/?\??/, ''));

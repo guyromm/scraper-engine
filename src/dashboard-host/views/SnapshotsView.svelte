@@ -9,7 +9,9 @@
 
   // scope: 'engine' → ALL enabled apps' snapshot tables; a tablePrefix string → only that
   // app's tables. Table list is manifest-driven (snap:tables), NOT hardcoded.
-  let { scope = 'engine' } = $props();
+  // only: the sub-tabs this mount shows (#431 step 1: the shell's Data tab shows snapshot/dump/analyze/ingest, its P2P
+  // tab shows network). null = all five, as before.
+  let { scope = 'engine', only = null } = $props();
 
   // Humanize a table name into a label (strip prefix + _all_snapshot, title-case).
   function labelFor(name) {
@@ -62,9 +64,12 @@
   }
 
   // Sub-tab: snapshot | dump | analyze | ingest | network
-  let subTab = $state(getHashParams().get('stab') || 'network');
+  const SUB_TABS = ['snapshot', 'dump', 'analyze', 'ingest', 'network'];
+  const shown = (only && only.length) ? SUB_TABS.filter((t) => only.includes(t)) : SUB_TABS;
+  const stabFromHash = getHashParams().get('stab') || 'network';
+  let subTab = $state(shown.includes(stabFromHash) ? stabFromHash : shown[0]);
   $effect(() => {
-    updateHashParams({ stab: subTab === 'network' ? null : subTab });
+    updateHashParams({ stab: subTab === 'network' || shown.length === 1 ? null : subTab });
   });
 
   // ---- Snapshot run state (the "Snapshot" tab) ----
@@ -1016,14 +1021,16 @@
 
 <div class="wrap">
   <div class="page-head">
-    <h2>Snapshot Transfer</h2>
+    <h2>{only ? (shown.length === 1 && shown[0] === 'network' ? 'P2P' : 'Data') : 'Snapshot Transfer'}</h2>
+    {#if shown.length > 1}
     <div class="sub-tabs">
-      <button class:on={subTab === 'snapshot'} onclick={() => subTab = 'snapshot'}>Snapshot</button>
-      <button class:on={subTab === 'dump'} onclick={() => subTab = 'dump'}>Dump</button>
-      <button class:on={subTab === 'analyze'} onclick={() => subTab = 'analyze'}>Analyze</button>
-      <button class:on={subTab === 'ingest'} onclick={() => subTab = 'ingest'}>Ingest</button>
-      <button class:on={subTab === 'network'} onclick={() => subTab = 'network'}>Network</button>
+      {#if shown.includes('snapshot')}<button class:on={subTab === 'snapshot'} onclick={() => subTab = 'snapshot'}>Snapshot</button>{/if}
+      {#if shown.includes('dump')}<button class:on={subTab === 'dump'} onclick={() => subTab = 'dump'}>Dump</button>{/if}
+      {#if shown.includes('analyze')}<button class:on={subTab === 'analyze'} onclick={() => subTab = 'analyze'}>Analyze</button>{/if}
+      {#if shown.includes('ingest')}<button class:on={subTab === 'ingest'} onclick={() => subTab = 'ingest'}>Ingest</button>{/if}
+      {#if shown.includes('network')}<button class:on={subTab === 'network'} onclick={() => subTab = 'network'}>Network</button>{/if}
     </div>
+    {/if}
   </div>
 
   {#if subTab === 'snapshot'}

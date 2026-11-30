@@ -134,5 +134,27 @@ eq('tableDiff old analysis falls back', tableDiff({ newTokenCount: 2, newerCount
 eq('tableDiff keeps revised in one-row-per-key', tableDiff({ newTokenCount: 0, newerCount: 9, newerIngestableCount: 0, revisedCount: 4 }), 4);
 eq('rangeDiff uses ingestable', rangeDiff({ tables: { t: { newTokenCount: 1, newerCount: 9, newerIngestableCount: 0 } } }), 1);
 
+// SKIP REASONS (#20, 11-30): every range left out gets a reason; ranges that need nothing are not reported.
+{
+  const why = (r) => r.skipped.map((w) => `${w.seed.id}:${w.reason}`);
+  const peers = [{ peerId: 'A', rangeSeeds: [
+    R(1, 'ids', 1, 100, 'i1', 'd1'), R(2, 'data', 1, 100, 'd1', 'i1'),           // data waits for its ids pair
+    R(3, 'ids', 101, 200, 'i2', 'd2', false),                                     // cold, not asked yet
+    R(4, 'ids', 201, 300, 'i3', 'd3'),                                            // on the retry clock
+    R(5, 'ids', 301, 400, 'i4', 'd4', true, 'u'),                                 // its table:flavor is downloading
+    R(6, 'ids', 401, 500, 'i5', 'd5', true, 'off'),                               // table disabled
+    R(7, 'ids', 501, 600, 'i6', 'd6'),                                            // done: not a skip
+  ] }];
+  const tableCfg = (t) => (t === 'off' ? { enabled: false, flavors: [] } : cfgAll());
+  const r = run({ peers, tableCfg, rangeDone: new Map([['i6', 1]]), attempted: new Map([['i3', NOW - 1000]]), inFlightTF: new Set(['u:ids']) });
+  eq('skip reasons', why(r).sort(), ['2:ids-pair-unanalysed', '3:cold-warm-asked', '4:retry-clock', '5:table-busy', '6:table-off'].sort());
+  eq('picked beside the skips', ids(r), [1]);
+  const r2 = run({ peers, tableCfg, rangeDone: new Map([['i6', 1]]), warmAsked: new Map([['i2', NOW - 1000]]) });
+  eq('cold, already asked', why(r2).filter((x) => x.startsWith('3:')), ['3:cold-waiting']);
+  // an analysed ids range whose data pair has nothing to pull: neither is a skip
+  const r3 = run({ peers: [{ peerId: 'A', rangeSeeds: [R(1, 'ids', 1, 100, 'i1', 'd1'), R(2, 'data', 1, 100, 'd1', 'i1')] }], pairAnalysis: new Map([['i1', { diff: 0 }]]) });
+  eq('nothing to pull is not a skip', [why(r3), ids(r3)], [[], []]);
+}
+
 console.log(`${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

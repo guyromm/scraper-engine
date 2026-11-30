@@ -32,7 +32,9 @@ export const RANGE_DL_DEFAULTS = Object.freeze({
  * @param {(table:string)=>{enabled:boolean, flavors:string[]}} p.tableCfg
  * @param {number} p.nowMs
  * @param {object} [p.cfg]
- * @returns {{candidates:Array<{peerId, seed, dlKey, rows, boosted:false, range:true}>, warm:Array<{peerId, seed}>}}
+ * @returns {{candidates:Array<{peerId, seed, dlKey, rows, boosted:false, range:true}>, warm:Array<{peerId, seed}>,
+ *            skipped:Array<{peerId, seed, reason:string}>}}  reason: table-off | ids-pair-unanalysed | cold-warm-asked |
+ *            cold-waiting | retry-clock | table-busy
  */
 export function selectRangeDownloads({ peers, rangeDone, pairAnalysis, inFlightTF = new Set(), attempted = new Map(),
   warmAsked = new Map(), resumable = new Set(), tableCfg, nowMs, cfg = {} }) {
@@ -58,10 +60,15 @@ export function selectRangeDownloads({ peers, rangeDone, pairAnalysis, inFlightT
   all.sort((a, b) => (a.s.flavor === b.s.flavor ? 0 : a.s.flavor === 'data' ? -1 : 1)
     || (rowsOf(a.s) - rowsOf(b.s)) || (Number(b.s.hi) - Number(a.s.hi)));
 
+  // SKIP REASONS (#20, 2026-11-30): every range this pass leaves out is reported with WHY, so the caller can say why a
+  // range waited (dev-b 11-28: ig_search_posts deltas landed 1-2 h apart and nothing in the log told which gate held them).
+  // A range that needs nothing (done, analysed ids, a data pair with nothing to pull) is not a skip and is not reported.
+  const skipped = [];
+  const skip = (peerId, s, reason) => skipped.push({ peerId, seed: s, reason });
   for (const { peerId, s } of all) {
     if (!s || !s.table || !s.flavor) continue;
     const cfgT = tableCfg(s.table);
-    if (!cfgT?.enabled || !(cfgT.flavors || []).includes(s.flavor)) continue;
+    if (!cfgT?.enabled || !(cfgT.flavors || []).includes(s.flavor)) { skip(peerId, s, 'table-off'); continue; }
     if (isDone(s.infohash)) continue;
     if (s.flavor === 'ids' && s.infohash && pairAnalysis.has(s.infohash)) continue;   // analysed; its data pair is next
     const key = attemptKey(peerId, s);
@@ -70,15 +77,20 @@ export function selectRangeDownloads({ peers, rangeDone, pairAnalysis, inFlightT
       // Its ids pair must be resolved as worth pulling. Done-as-nothing-new pairs never reach here (the caller marks
       // the data infohash done too); no analysis yet → wait for the ids range.
       const a = s.pairInfohash ? pairAnalysis.get(s.pairInfohash) : null;
-      if (!a || !(Number(a.diff) >= C.closedMinDiffRows)) continue;
+      if (!a) { skip(peerId, s, 'ids-pair-unanalysed'); continue; }
+      if (!(Number(a.diff) >= C.closedMinDiffRows)) continue;
     }
     seen.add(key);
-    if (!s.magnet) { if (!recently(warmAsked, key)) warm.push({ peerId, seed: s }); continue; }
-    if (recently(attempted, key)) continue;
-    if (inFlightTF.has(`${s.table}:${s.flavor}`)) continue;
+    if (!s.magnet) {
+      if (!recently(warmAsked, key)) { warm.push({ peerId, seed: s }); skip(peerId, s, 'cold-warm-asked'); }
+      else skip(peerId, s, 'cold-waiting');
+      continue;
+    }
+    if (recently(attempted, key)) { skip(peerId, s, 'retry-clock'); continue; }
+    if (inFlightTF.has(`${s.table}:${s.flavor}`)) { skip(peerId, s, 'table-busy'); continue; }
     picked.push({ peerId, seed: s, dlKey: `${peerId}:${s.id}`, rows: s.rows || 0, boosted: false, range: true });
   }
-  return { candidates: picked, warm };
+  return { candidates: picked, warm, skipped };
 }
 
 /** The diff an ids analysis implies for a range: new keys + newer sightings (what a data pull would add). */

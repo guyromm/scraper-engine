@@ -1602,10 +1602,22 @@ self.onmessage = async (e) => {
         result = await seedSetRange(db, payload.seedId, payload);
         break;
 
-      case 'snap:seed-histogram':
-        // yieldLock: the chunked histogram releases the DB between rowid chunks (2026-11-11 capture wedge).
-        result = await seedHistogram(db, payload.seedId, payload.buckets, yieldLock);
+      case 'snap:seed-histogram': {
+        // OWN LOCK PER STATEMENT (2026-11-29). Since #592 a first chart can outlive this message: after 20 s the caller
+        // gets `pending` and the compute goes on in the background. It used to borrow this message's yieldLock, so once
+        // the handler had returned (and released), the compute's last pause re-acquired the DB mutex and nobody released
+        // it: every later op waited forever (dev-b DB wedges 19:38Z and 23:15Z, ~7 min of capture each, cleared only by a
+        // Chrome restart). The message therefore gives up its lock here, each histogram statement takes and releases the
+        // mutex itself, and the pause between chunks is a plain sleep with nothing held.
+        release();
+        release = () => {};
+        const lockedDb = { query: async (sql, params) => {
+          const rel = await acquireDbLock();
+          try { return await db.query(sql, params); } finally { rel(); }
+        } };
+        result = await seedHistogram(lockedDb, payload.seedId, payload.buckets, (ms) => new Promise((r) => setTimeout(r, ms)));
         break;
+      }
 
       default:
         result = { error: `unknown message type: ${type}` };
