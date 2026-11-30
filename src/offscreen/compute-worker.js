@@ -127,13 +127,14 @@ async function onSandboxMessage(e) {
   if (d.kind === 'error') { _frame._bundleReject?.(new Error(d.error)); return; }
   if (d.kind === 'run-done') { const r = _runs.get(d.runId); if (r) { _runs.delete(d.runId); r.resolve(d.result); } return; }
   if (d.kind === 'run-error') { const r = _runs.get(d.runId); if (r) { _runs.delete(d.runId); r.reject(new Error(d.error)); } return; }
+  if (d.kind === 'parse-done') { const r = _runs.get(d.runId); if (r) { _runs.delete(d.runId); r.resolve(d.results); } return; }
   if (d.kind === 'call') {
     // Brokered service the sandbox asked us to perform.
     let out, err = null;
     try {
       if (d.fn === 'db.query') out = (await q(d.args.sql, d.args.params || []));
       else if (d.fn === 'db.exec') out = (await exec(d.args.sql, d.args.params || []));
-      else if (d.fn === 'asset') out = await getAssetB64(_loadedSlug, _resolveAssetDecl(_loadedSlug, d.args.key));
+      else if (d.fn === 'asset') { const sl = String(_loadedSlug).split('#')[0]; out = await getAssetB64(sl, _resolveAssetDecl(sl, d.args.key)); }
       else if (d.fn === 'log') { console.log(`[compute:${_loadedSlug}]`, d.args.msg); out = true; }
       else throw new Error(`unknown brokered fn '${d.fn}'`);
     } catch (ex) { err = String(ex && ex.message || ex); }
@@ -166,16 +167,17 @@ function runtimeDecls(runtime) {
 
 // Load (or reload) the app's compute bundle into the sandbox. Reloads when the app's sha changes
 // (dev hot-reload) — the sandbox re-evals fresh.
-async function loadBundle(slug) {
+async function loadBundle(slug, kind = 'compute') {
   await ensureFrame();
-  const res = await execWorker('scraper:compute-bundle', { slug });   // relayed to the worker
-  if (!res || res.error) throw new Error(res?.error || `no compute bundle for '${slug}'`);
-  if (_loadedSlug === slug && _loadedSha === res.sha) return;          // already current
-  _loadedSlug = slug; _loadedSha = res.sha;
+  const res = await execWorker('scraper:compute-bundle', { slug, kind });   // relayed to the worker
+  if (!res || res.error) throw new Error(res?.error || `no ${kind} bundle for '${slug}'`);
+  const tag = kind === 'compute' ? slug : `${slug}#${kind}`;
+  if (_loadedSlug === tag && _loadedSha === res.sha) return;          // already current
+  _loadedSlug = tag; _loadedSha = res.sha;
   const ready = new Promise((resolve, reject) => { _frame._bundleResolve = resolve; _frame._bundleReject = reject; });
   _frame.contentWindow.postMessage({ __compute: true, kind: 'init', code: res.code, manifest: res.manifest }, '*');
   await ready;
-  console.log(`[compute] loaded ${slug}@${String(res.sha).slice(0, 8)} bundle`);
+  console.log(`[compute] loaded ${slug}@${String(res.sha).slice(0, 8)} ${kind} bundle`);
 }
 
 // Run ONE job's incremental batch in the sandbox. Returns the job's {processed, cursor, done}.
@@ -186,6 +188,96 @@ function runJobInSandbox(job, params) {
     _frame.contentWindow.postMessage({ __compute: true, kind: 'run', runId, job, params }, '*');
     setTimeout(() => { if (_runs.has(runId)) { _runs.delete(runId); reject(new Error(`compute job '${job}' timeout`)); } }, 120000);
   });
+}
+
+// ---- Registered parsers over r (docs/APP-AUTHORING.md 1b) --------------------------------------
+//
+// manifest.parsers = { entry, items: [{ name, ops, table, conflict, version, batch }] }. The app's parsers bundle assigns
+// self.__parsers = { name: (row) => [ {col: value, ...}, ... ] }: a PURE function of ONE captured r row
+// ({id, ts, url, s, op, v}). It gets no DB, no network and no clock, so the same r row always parses the same way.
+// The ENGINE (not the app, never the collector):
+//   - reads r rows of the declared ops above the parser's cursor (r_op_id_idx seek per op, oldest first, `batch` rows);
+//   - runs parse() on each in the sandbox;
+//   - upserts every returned object into <prefix><table> (only columns the table has; req_id = r.id and seen_at = r.ts
+//     unless the parser sets them), ON CONFLICT <conflict> DO UPDATE, so a re-parse REPLACES the earlier output;
+//   - advances the cursor (compute_job_state job 'parser:<name>', value '<version>:<r.id>') past every row it read.
+// RE-PARSE = bump the parser's `version` in the manifest: the cursor no longer matches, restarts at 0, and every
+// stored capture is parsed again (no re-visit). A row whose parse() throws is logged loudly (log + last_error) and
+// skipped; it is re-parsed on the next version bump.
+function parseInSandbox(fn, rows) {
+  const runId = ++_runSeq;
+  return new Promise((resolve, reject) => {
+    _runs.set(runId, { resolve, reject });
+    _frame.contentWindow.postMessage({ __compute: true, kind: 'parse', runId, fn, rows }, '*');
+    setTimeout(() => { if (_runs.has(runId)) { _runs.delete(runId); reject(new Error(`parser '${fn}' timeout`)); } }, 120000);
+  });
+}
+
+const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const _tableCols = new Map();   // table -> Set(columns), per tick
+async function tableCols(table) {
+  if (_tableCols.has(table)) return _tableCols.get(table);
+  const rows = await q(`SELECT name FROM pragma_table_info(?)`, [table]);
+  const set = new Set(rows.map(r => r.name));
+  _tableCols.set(table, set);
+  return set;
+}
+
+// One parser, up to `maxBatches` batches. Returns { processed (r rows read), written (rows upserted), done }.
+async function runParser(app, p, maxBatches = 4) {
+  const job = `parser:${p.name}`;
+  const table = app.prefix + p.table;
+  if (!IDENT.test(table)) throw new Error(`parser '${p.name}': bad table name '${table}'`);
+  const conflictCols = String(p.conflict).replace(/[()\s]/g, '').split(',').filter(Boolean);
+  if (!conflictCols.length || !conflictCols.every(c => IDENT.test(c))) throw new Error(`parser '${p.name}': bad conflict '${p.conflict}'`);
+  const cols = await tableCols(table);
+  if (!cols.size) throw new Error(`parser '${p.name}': table ${table} does not exist`);
+  const st = await getJobState(app.slug, job);
+  const m = /^(.*):(\d+)$/.exec(String(st.cursor || ''));
+  let cursor = m && m[1] === p.version ? Number(m[2]) : 0;   // another version (or none) = parse everything again
+  let processed = 0, written = 0, done = false;
+  for (let b = 0; b < maxBatches && !done; b++) {
+    const t0 = Date.now();
+    let batch = [];
+    for (const op of p.ops) {   // one index seek per op, then the oldest `batch` across them
+      batch = batch.concat(await q(`SELECT id, ts, url, s, op, v FROM r WHERE op = ? AND id > ? ORDER BY id LIMIT ?`, [op, cursor, p.batch]));
+    }
+    batch.sort((a, b2) => a.id - b2.id);
+    batch = batch.slice(0, p.batch);
+    if (!batch.length) { done = true; await saveJobOk(app.slug, job, `${p.version}:${cursor}`, 0, Date.now() - t0); break; }
+    const results = await parseInSandbox(p.name, batch);
+    const errs = [];
+    for (let i = 0; i < batch.length; i++) {
+      const row = batch[i], res = results?.[i] || {};
+      if (res.error) { errs.push(`r.id ${row.id}: ${res.error}`); continue; }
+      for (const o of (Array.isArray(res.rows) ? res.rows : [])) {
+        if (!o || typeof o !== 'object') continue;
+        const rec = { ...o };
+        if (cols.has('req_id') && rec.req_id == null) rec.req_id = row.id;
+        if (cols.has('seen_at') && rec.seen_at == null) rec.seen_at = row.ts;
+        const keys = Object.keys(rec).filter(k => cols.has(k) && IDENT.test(k));
+        if (!conflictCols.every(c => keys.includes(c))) { errs.push(`r.id ${row.id}: output lacks conflict column(s) ${p.conflict}`); continue; }
+        const vals = keys.map(k => { const v = rec[k]; return v == null ? null : (typeof v === 'object' ? JSON.stringify(v) : v); });
+        const upd = keys.filter(k => !conflictCols.includes(k)).map(k => `"${k}" = excluded."${k}"`);
+        await exec(`INSERT INTO "${table}" (${keys.map(k => `"${k}"`).join(', ')}) VALUES (${keys.map(() => '?').join(', ')})
+                    ON CONFLICT (${conflictCols.map(c => `"${c}"`).join(', ')}) DO ${upd.length ? `UPDATE SET ${upd.join(', ')}` : 'NOTHING'}`, vals);
+        written++;
+      }
+    }
+    cursor = batch[batch.length - 1].id;
+    processed += batch.length;
+    done = batch.length < p.batch;
+    if (errs.length) {
+      const msg = `parser ${app.slug}/${p.name}: ${errs.length} row(s) failed: ${errs.slice(0, 3).join(' | ')}`.slice(0, 900);
+      console.warn(`[compute] ${msg}`);
+      try { await exec(`INSERT INTO log (source, level, msg) VALUES (?, 'error', ?)`, [app.slug, msg]); } catch {}
+      await saveJobOk(app.slug, job, `${p.version}:${cursor}`, batch.length, Date.now() - t0);
+      await saveJobErr(app.slug, job, msg, Date.now() - t0);
+    } else {
+      await saveJobOk(app.slug, job, `${p.version}:${cursor}`, batch.length, Date.now() - t0);
+    }
+  }
+  return { processed, written, done };
 }
 
 // ---- Job-state (incremental cursor) ---------------------------------------------------------
@@ -231,16 +323,33 @@ export async function runComputeTick(only = null) {
     const apps = cfgRes?.apps || [];
     for (const app of apps) {
       _cfgBySlug.set(app.slug, app);
-      // Optional _meta enable gate (default ON if the app declares none).
+      // Optional _meta enable gate (default ON if the app declares none). It gates the app's compute JOBS only;
+      // registered parsers (below) are the app's data ingest and always run.
+      let jobsOn = true;
       if (app.enabledKey) {
         const g = await q(`SELECT value FROM _meta WHERE key=?`, [app.enabledKey]);
-        if (g.length && String(g[0].value) === '0') continue;
+        if (g.length && String(g[0].value) === '0') jobsOn = false;
+      }
+      _tableCols.clear();
+      for (const p of (app.parsers || [])) {
+        if (only && (only.slug !== app.slug || only.job !== `parser:${p.name}`)) continue;
+        try {
+          await loadBundle(app.slug, 'parsers');
+          const r = await runParser(app, p);
+          summary.jobs++; summary.processed += r.processed;
+          if (r.processed > 0) console.log(`[compute] ${app.slug}/parser:${p.name}: ${r.processed} r rows -> ${r.written} rows (done=${r.done})`);
+        } catch (err) {
+          const msg = String(err && err.message || err);
+          await saveJobErr(app.slug, `parser:${p.name}`, msg, 0);
+          summary.errors.push(`${app.slug}/parser:${p.name}: ${msg}`);
+          console.warn(`[compute] ${app.slug}/parser:${p.name} failed:`, String(err && err.stack || err));
+        }
       }
       let bundleLoaded = false;
-      for (const job of app.jobs) {
+      for (const job of (jobsOn ? app.jobs : [])) {
         if (only && (only.slug !== app.slug || only.job !== job.name)) continue;
         try {
-          if (!bundleLoaded) { await loadBundle(app.slug); bundleLoaded = true; }
+          if (!bundleLoaded) { await loadBundle(app.slug, 'compute'); bundleLoaded = true; }
           const st = await getJobState(app.slug, job.name);
           const t0 = Date.now();
           const r = await runJobInSandbox(job.name, { cursor: st.cursor, batch: job.batch, ...job.params });

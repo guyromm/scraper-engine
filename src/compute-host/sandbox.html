@@ -116,12 +116,13 @@
       if (d.kind === 'init') {
         manifest = d.manifest || {};
         try {
+          self.__compute = undefined; self.__parsers = undefined;   // never run a previous app's functions
           // eslint-disable-next-line no-eval
           (0, eval)(d.code);
-          if (!self.__compute || typeof self.__compute !== 'object') {
-            throw new Error('compute bundle did not assign self.__compute');
+          if ((!self.__compute || typeof self.__compute !== 'object') && (!self.__parsers || typeof self.__parsers !== 'object')) {
+            throw new Error('bundle assigned neither self.__compute nor self.__parsers');
           }
-          parentWin.postMessage({ __compute: true, kind: 'ready', jobs: Object.keys(self.__compute) }, '*');
+          parentWin.postMessage({ __compute: true, kind: 'ready', jobs: Object.keys(self.__compute || {}).concat(Object.keys(self.__parsers || {})) }, '*');
         } catch (err) {
           parentWin.postMessage({ __compute: true, kind: 'error', error: String(err && err.stack || err) }, '*');
         }
@@ -135,6 +136,17 @@
         } catch (err) {
           parentWin.postMessage({ __compute: true, kind: 'run-error', runId, error: String(err && err.stack || err) }, '*');
         }
+      } else if (d.kind === 'parse') {
+        // REGISTERED PARSER (docs/APP-AUTHORING.md 1b): a PURE function of one captured r row. No ctx: no DB, no
+        // assets, no logging, so the same row always parses the same way and a re-parse is just a re-run.
+        const { runId, fn, rows } = d;
+        const f = self.__parsers && self.__parsers[fn];
+        const results = (rows || []).map((row) => {
+          if (typeof f !== 'function') return { error: `no parser '${fn}' (the bundle must assign self.__parsers)` };
+          try { const out = f(row); return { rows: Array.isArray(out) ? out : [] }; }
+          catch (err) { return { error: String(err && err.message || err).slice(0, 300) }; }
+        });
+        parentWin.postMessage({ __compute: true, kind: 'parse-done', runId, results }, '*');
       } else if (d.kind === 'response') {
         const p = pending.get(d.id);
         if (p) { pending.delete(d.id); d.error ? p.reject(new Error(d.error)) : p.resolve(d.result); }

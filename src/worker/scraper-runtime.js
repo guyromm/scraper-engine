@@ -170,9 +170,11 @@ export async function resolveActiveDashboard(db) {
 // {mjs,wasm}, models:[{key,url,sha256,...}], jobs:[{name,alarmEveryMin,batch,...}] }. Returns
 // { code, slug, manifest, sha } or null if the app ships no compute section. co.sha lets the
 // framework hot-reload the bundle on a dev push (same pattern as the dashboard).
-export async function resolveComputeBundle(db, slug) {
+// kind 'parsers' resolves manifest.parsers.entry instead (the app's registered parsers over r, see
+// computeAppsConfig and docs/APP-AUTHORING.md section 1b).
+export async function resolveComputeBundle(db, slug, kind = 'compute') {
   const raw = await resolveManifest(db, slug);
-  const compute = raw?.compute;
+  const compute = kind === 'parsers' ? raw?.parsers : raw?.compute;
   const entry = compute?.entry;
   if (!entry) return null;
   try {
@@ -190,18 +192,28 @@ export async function computeAppsConfig(db) {
   const out = [];
   for (const row of en.rows) {
     const raw = await resolveManifest(db, row.id);
-    if (!raw?.compute?.entry || !Array.isArray(raw.compute.jobs) || !raw.compute.jobs.length) continue;
+    const hasJobs = !!(raw?.compute?.entry && Array.isArray(raw.compute.jobs) && raw.compute.jobs.length);
+    // REGISTERED PARSERS (docs/APP-AUTHORING.md 1b): manifest.parsers = { entry, items: [{ name, ops, table,
+    // conflict, version, batch }] }. The ENGINE reads r (op seek, above the parser's cursor), hands each row to the
+    // app's pure parse function in the sandbox, and upserts the result into the declared table.
+    const parsers = (raw?.parsers?.entry && Array.isArray(raw.parsers.items) ? raw.parsers.items : [])
+      .filter(p => p && p.name && Array.isArray(p.ops) && p.ops.length && p.table && p.conflict)
+      .map(p => ({ name: String(p.name), ops: p.ops.map(String), table: String(p.table), conflict: String(p.conflict),
+                   version: String(p.version || '1'), batch: Math.max(1, Math.min(50, Number(p.batch) || 5)) }));
+    if (!hasJobs && !parsers.length) continue;
     out.push({
       slug: row.id,
-      enabledKey: raw.compute.enabledKey || null,   // optional _meta gate (default ON if absent)
-      runtime: raw.compute.runtime || {},
-      models: raw.compute.models || [],
-      jobs: raw.compute.jobs.map(j => ({
+      prefix: raw.tablePrefix || '',
+      enabledKey: hasJobs ? (raw.compute.enabledKey || null) : null,   // optional _meta gate (default ON if absent)
+      runtime: raw?.compute?.runtime || {},
+      models: raw?.compute?.models || [],
+      jobs: hasJobs ? raw.compute.jobs.map(j => ({
         name: j.name,
         alarmEveryMin: j.alarmEveryMin || 5,
         batch: j.batch || 20,
         params: j.params || {},
-      })),
+      })) : [],
+      parsers,
     });
   }
   return out;

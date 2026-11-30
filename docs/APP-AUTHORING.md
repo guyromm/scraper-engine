@@ -42,7 +42,41 @@ site <-> browser traffic --capture (manifest.match)--> r (raw responses, op-tagg
 over an end-to-end encrypted websocket, so its MAIN-world Store hook writes `wa_*_raw` tables. Any NEW exception
 needs the maintainer's explicit yes first, and you must show the traffic really has no usable copy.
 
-"The response is HTML, not JSON" is NOT an exception. See section 2.
+"The response is HTML, not JSON" is NOT an exception to the rule that the collector writes no data. See section 2
+and 1b.
+
+## 1b. REGISTERED PARSERS: the JS form of the same pipeline (for HTML and stream responses)
+
+SQL views stay the default, and the only form for JSON. For a response SQL handles badly, an app may register a JS
+parser instead; examples are server-rendered HTML and React server-component / octet-stream streams. The maintainer
+approved this on 2026-11-30. A registered parser follows the same rules as a view:
+
+- **Declared in the manifest, next to snapshotMap,** with its input op(s) and its output table:
+  ```json
+  "parsers": { "entry": "parsers/bundle.js",
+               "items": [{ "name": "connections", "ops": ["LIPeopleSearch"], "table": "connections_snapshot",
+                           "conflict": "(handle, seen_at)", "version": "1", "batch": 5 }] }
+  ```
+  The bundle (IIFE, like the collector) assigns `self.__parsers = { connections: (row) => [ {...}, ... ] }`.
+- **The ENGINE runs it,** never the collector:
+  - The compute framework (`src/offscreen/compute-worker.js`, every compute tick) reads `r` rows of the declared ops
+    above the parser's cursor: one `r_op_id_idx` seek per op, oldest first, `batch` rows at a time.
+  - It calls the parser in the compute sandbox on each row, `{id, ts, url, s, op, v}`.
+  - It upserts every returned object into `<prefix><table>`. Only the table's columns are used. `req_id` = r.id and
+    `seen_at` = r.ts, unless the parser sets them. The write is `ON CONFLICT <conflict> DO UPDATE`.
+  - The cursor lives in `compute_job_state` (job `parser:<name>`, value `<version>:<r.id>`).
+- **Pure and deterministic:** the function gets one row and nothing else (no DB, no network, no clock, no random).
+  The same capture always gives the same output.
+- **Re-runnable:** bump `version` and the engine restarts the cursor at 0. It re-parses every stored capture and
+  REPLACES the earlier output; no re-visit is needed.
+- **Failures are loud, not fatal:** a row whose parse throws is written to `log` (level error) and to the job's
+  `last_error`, then skipped. The next version bump parses it again.
+- **The collector still writes no data rows.** To know how many results a page held, it waits until the parser's
+  cursor has passed the page's r.id, then counts the output table WHERE req_id = that r.id.
+- The output table is an ordinary snapshot table (section 4: uidx on the conflict key, req_id index). It has NO
+  snapshotMap entry: the parser is its ingest. One producer per table, either a view or a parser, never both.
+- Test the parse function offline on real captured rows (`tools/db.mjs --json`). Then verify live: the cursor
+  advances, the table fills, and `log` shows no parser errors.
 
 ## 2. CHOOSE THE CAPTURE FORM (manifest.match), then write the view for it
 
@@ -53,7 +87,7 @@ Look at the real traffic first (`r` rows for the page, `op` grouped), then pick 
 | JSON / GraphQL API responses | host in `match.hosts` (capture is host-wide) | the JSON body | JSON functions |
 | Next.js page (`__NEXT_DATA__`) | `match.capture: [{urlRegex}]` | the extracted JSON | JSON functions |
 | HTML with the data in `<script type="application/json">` blocks | `match.rawHtml: [{urlRegex, jsonScriptMarkers: ["..."]}]` | a JSON array of the matching blocks only | `json_tree` / `json_each` (example: FB `event_pages`) |
-| HTML with no JSON carrying the data (server-rendered markup) | `match.rawHtml: [{urlRegex}]` | the document, verbatim | `instr`/`substr` + a recursive CTE to split items, `re_capture`/`re_replace` for fields (example: LinkedIn `connections`) |
+| HTML with no JSON carrying the data (server-rendered markup) | `match.rawHtml: [{urlRegex}]` | the document, verbatim | a registered JS parser (section 1b, example: LinkedIn `connections`), or a view with `re_capture`/`re_replace` when the fields are simple |
 
 - Give every captured page or op a name with `match.opRules: [{match, op}]`. The view seeks on `r.op = '<Op>'`
   (index `r_op_id_idx`).
@@ -152,8 +186,10 @@ CREATE VIEW things AS
 ## Checklist (answer every line before the first commit of a new app or data kind)
 
 - [ ] Which `r.op` carries the data, in which capture form (section 2)? Did I look at the real traffic?
-- [ ] Is every data field produced by a SQL VIEW over `r`, self-floored, emitting `req_id` and `seen_at`?
-- [ ] Does a `snapshotMap` entry move it into a `*_snapshot` table with a unique conflict index and a req_id index?
+- [ ] Is every data field produced by a SQL VIEW over `r` (self-floored, emitting `req_id` and `seen_at`) or, for HTML/streams,
+      by a registered parser (section 1b)?
+- [ ] Does a `snapshotMap` entry (or the parser's declaration) move it into a `*_snapshot` table with a unique conflict
+      index and a req_id index?
 - [ ] Does the collector write ONLY queues / targets / attempt logs / `_meta` (no data rows, no JS parsing)?
 - [ ] Do the view's literals avoid bare app object names (prefixer trap), and did I check the installed text?
 - [ ] Did I verify the view offline on real captures AND live, and see one snapshot tick ingest it?

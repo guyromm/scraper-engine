@@ -1448,7 +1448,7 @@ self.onmessage = async (e) => {
         // The REQUESTED app's compute bundle (self-contained JS) from its DB package — the compute
         // sandbox evals it. Returns { code, slug, manifest, compute, sha } or an error.
         const { resolveComputeBundle } = await import('./scraper-runtime.js');
-        const b = await resolveComputeBundle(db, payload.slug);
+        const b = await resolveComputeBundle(db, payload.slug, payload.kind === 'parsers' ? 'parsers' : 'compute');
         result = b || { error: `app '${payload.slug || '(none)'}' ships no compute bundle` };
         break;
       }
