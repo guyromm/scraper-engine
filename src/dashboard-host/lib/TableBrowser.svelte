@@ -32,6 +32,29 @@
   const redact = (v) => (v == null ? '' : String(v).replace(CRED_KEY, '$1"‹hidden›"'));
   const ident = (s) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(s);
 
+  // ...AND THEY NEVER LEAVE THE DB (fix forward of deb0c69, review by dev-a, thread #5926). Hiding in the page still
+  // sent the value to the page (and, through the remote dashboard relay, to another browser), so every rule below
+  // works in the SELECT itself:
+  //   - columns never selected: the credential-name pattern above, plus r's raw headers/bodies and login emails;
+  //   - login/remote tables (*_remote, sync_remote_state): only an allow-list of plain columns;
+  //   - key/value tables (_meta and alike): the value is replaced IN SQL when the KEY looks like a credential
+  //     (log_master_secret*, log_reader_key, p2p_trust_secrets, *_key, *token*, *secret* ...).
+  const HIDE_COLS = new Set(['req_h', 'resp_h', 'req_body', 'req_headers', 'resp_headers', 'headers', 'email', 'jwt_email']);
+  const REMOTE_TABLE = /(_remote|^sync_remote_state)$/;
+  const REMOTE_OK_COL = /^(id|label|name|kind|app|slug|method|enabled|status|interval_s|created_at|updated_at|last_[a-z_]*_at|last_status|last_error|[a-z_]*url)$/;
+  const SECRET_KEY_SQL = ["%secret%", "%password%", "%token%", "%cookie%", "%session%", "%jwt%", "%bearer%", "%private%", "%credential%", "%\\_key", "%apikey%", "%auth%"]
+    .map((p) => `lower(key) LIKE '${p}'${p.includes("\\") ? " ESCAPE '\\'" : ""}`).join(" OR ");
+  function shownCols(tbl, all) {
+    let c = all.filter(ident).filter((x) => !CRED_COL.test(x) && !HIDE_COLS.has(x));
+    if (REMOTE_TABLE.test(tbl)) c = c.filter((x) => REMOTE_OK_COL.test(x));
+    return c;
+  }
+  function selExpr(c, all) {
+    const cut = `substr(CAST("${c}" AS TEXT), 1, ${CELL_MAX})`;
+    if (c === 'value' && all.includes('key')) return `CASE WHEN ${SECRET_KEY_SQL} THEN '‹hidden›' ELSE ${cut} END AS "value"`;
+    return `${cut} AS "${c}"`;
+  }
+
   async function loadTables() {
     try {
       const all = await q(`SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`);
@@ -48,8 +71,10 @@
     if (!t || !t.rowid) return;
     loading = true;
     try {
-      cols = (await q(`SELECT name FROM pragma_table_info(?) ORDER BY cid`, [table])).map((c) => c.name).filter(ident).filter((c) => !CRED_COL.test(c));
-      const sel = cols.map((c) => `substr(CAST("${c}" AS TEXT), 1, ${CELL_MAX}) AS "${c}"`).join(', ');
+      const all = (await q(`SELECT name FROM pragma_table_info(?) ORDER BY cid`, [table])).map((c) => c.name);
+      cols = shownCols(table, all);
+      if (!cols.length) { err = 'no column of this table can be shown (all are credential-like)'; loading = false; return; }
+      const sel = cols.map((c) => selExpr(c, all)).join(', ');
       let out;
       if (toNewer && upper) {
         out = await q(`SELECT rowid AS __rid, ${sel} FROM "${table}" WHERE rowid >= ? ORDER BY rowid ASC LIMIT ${PAGE}`, [upper]);
