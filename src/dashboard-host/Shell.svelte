@@ -12,6 +12,8 @@
   import AppsView from './views/AppsView.svelte';
   import SnapshotsView from './views/SnapshotsView.svelte';
   import ParsersPanel from './lib/ParsersPanel.svelte';
+  import TableBrowser from './lib/TableBrowser.svelte';
+  import { readViewKey, writeViewKey } from './lib/view-state.js';
   import ConfigTab from './views/ConfigTab.svelte';
   import LlmView from './views/LlmView.svelte';
 
@@ -31,6 +33,11 @@
   ];
   const TOOL_IDS = TOOLS.map((t) => t.id);
   const DATA_SUBTABS = ['snapshot', 'dump', 'analyze', 'ingest'];
+  // DATA tab (#431 step 3a): 'tables' = the rowid-paged table browser, 'transfer' = the snapshot run + file transfer
+  // (the old Snapshots sub-tabs). In the URL as dsub; an old stab= link (snapshot/dump/analyze/ingest) opens transfer.
+  const DATA_SUBS = [{ id: 'tables', label: 'Tables' }, { id: 'transfer', label: 'Snapshot & transfer' }];
+  let dataSub = $state(readViewKey('dsub', ['tables', 'transfer'], hashParams().has('stab') ? 'transfer' : 'tables'));
+  function pickDataSub(id) { dataSub = id; writeViewKey('dsub', id === 'tables' ? null : id); }
 
   // ENGINE UPDATE BADGE. MV3 forbids an extension updating itself, so a stale install stays stale
   // until the user re-installs by hand. The Apps view carries the full banner + instructions; this
@@ -440,7 +447,9 @@
           <p>The engine-wide {active.tab === 'overview' ? 'overview' : 'targets and queues'} screen comes in a later step. For now, each app's {active.tab === 'overview' ? 'status' : 'targets and queues'} are on its own Overview:</p>
           <ul>{#each apps as a (a.slug)}<li><button class="link" onclick={() => pick({ kind: 'tab', scope: a.slug, tab: 'overview' })}>{a.slug}</button></li>{/each}</ul>
         </div>
-      {:else if active.tab === 'data'}<SnapshotsView scope="engine" only={DATA_SUBTABS} />
+      {:else if active.tab === 'data'}
+        <div class="data-subs">{#each DATA_SUBS as d (d.id)}<button class:on={dataSub === d.id} onclick={() => pickDataSub(d.id)}>{d.label}</button>{/each}</div>
+        {#if dataSub === 'tables'}<TableBrowser scope="engine" />{:else}<SnapshotsView scope="engine" only={DATA_SUBTABS} />{/if}
       {:else if active.tab === 'p2p'}<SnapshotsView scope="engine" only={['network']} />
       {:else if active.tab === 'config'}<ConfigTab />
       {:else if active.tab === 'logs'}<LogsView />{/if}
@@ -463,7 +472,11 @@
       {:else if (active.tab === 'data' || active.tab === 'p2p') && prefixOf[active.scope] == null}
         <div class="pending-kind"><p>Loading {active.scope}'s tables…</p></div>
       {:else if active.tab === 'data'}
-        {#key active.scope}<ParsersPanel slug={active.scope} /><SnapshotsView scope={prefixOf[active.scope]} only={DATA_SUBTABS} />{/key}
+        {#key active.scope}
+          <div class="data-subs">{#each DATA_SUBS as d (d.id)}<button class:on={dataSub === d.id} onclick={() => pickDataSub(d.id)}>{d.label}</button>{/each}</div>
+          <ParsersPanel slug={active.scope} />
+          {#if dataSub === 'tables'}<TableBrowser scope={prefixOf[active.scope]} />{:else}<SnapshotsView scope={prefixOf[active.scope]} only={DATA_SUBTABS} />{/if}
+        {/key}
       {:else if active.tab === 'p2p'}
         {#key active.scope}<SnapshotsView scope={prefixOf[active.scope]} only={['network']} />{/key}
       {:else}
@@ -503,6 +516,9 @@
   main { flex: 1; overflow: auto; }
   .app-frame { border: 0; width: 100%; height: 100%; display: block; }
   .err { color: #f38ba8; padding: 16px; }
+  .data-subs { display: flex; gap: 4px; padding: 10px 16px 0; }
+  .data-subs button { background: #fff; border: 1px solid #ccc; border-radius: 4px; padding: 4px 12px; cursor: pointer; font-size: 13px; }
+  .data-subs button.on { background: #e8f0fe; border-color: #1a73e8; color: #1a73e8; font-weight: 600; }
   .no-dash { padding: 32px; color: #a6adc8; line-height: 1.6; }
   .no-dash strong { color: #cdd6f4; }
   .no-dash .link, .pending-kind .link { background: none; border: 0; color: #1a73e8; cursor: pointer; padding: 0; font: inherit; text-decoration: underline; }
