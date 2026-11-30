@@ -845,6 +845,18 @@
   });
 
   // ---- Peer seeds: flat table + sorting ----
+  // SEED HISTOGRAMS ON DEMAND (#431 step 2, 2026-11-30). Every seed row used to mount a SeedHistogram that queried
+  // the seed's table on open and again every 60 s: one Snapshots/P2P visit queued hundreds of snap:seed-histogram
+  // jobs (dev-b's seven DB wedges on 11-30 started there, #616). Now a row draws its chart only when opened, and the
+  // open rows are in the URL (`hist=<seedId,...>`), so a refresh restores them.
+  let histOpen = $state(new Set(String(getHashParams().get('hist') || '').split(',').map(Number).filter((n) => n > 0)));
+  function toggleHist(id) {
+    const next = new Set(histOpen);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    histOpen = next;
+    updateHashParams({ hist: next.size ? [...next].join(',') : null });
+  }
+
   let peerSeedSort = $state(getHashParams().get('psort') || 'rows');
   let peerSeedDir = $state(getHashParams().get('psdir') || 'desc');
   $effect(() => {
@@ -1577,10 +1589,12 @@
                     <button class="action-btn small" onclick={() => handleActivateSeed(existing.id)} disabled={p2pBusy || !p2pState.active || busy}>Seed</button>
                   {/if}
                   <button class="action-btn small" onclick={() => handleRecreateSeed(t.key)} disabled={busy} title="Recreate with new settings">Recreate</button>
+                  <button class="action-btn small" class:on={histOpen.has(existing.id)} onclick={() => toggleHist(existing.id)}
+                          title="Rows per day: this seed vs our table (one query over the table, only while open)">Histogram</button>
                 {/if}
               </td>
             </tr>
-            {#if existing}
+            {#if existing && histOpen.has(existing.id)}
               <tr class="hist-row">
                 <td colspan="12">
                   <SeedHistogram seedId={existing.id} />
@@ -2053,6 +2067,7 @@
     padding: 0 4px; width: 120px; outline: none;
   }
   .action-btn.small { padding: 2px 8px; font-size: 11px; }
+  .action-btn.small.on { background: #e8f0fe; border-color: #1a73e8; color: #1a73e8; }
   .action-btn.danger { color: #c00; border-color: #daa; }
   .seeds-header { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
   .tp-up { color: #1a73e8; font-size: 11px; font-variant-numeric: tabular-nums; }
