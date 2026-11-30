@@ -1686,15 +1686,31 @@ async function getStatus() {
   }
 
   const tableCounts = {};
+  const tableApprox = {};   // name -> true when tableCounts[name] is MAX(rowid), not an exact count
   const tableErrors = {};
   try {
     // SQLite catalog: list user tables (skip internal sqlite_* and the SAH pool).
     const tableResult = await db.query(
       "SELECT name AS tablename FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
     );
+    // NO FULL COUNT OF A BIG TABLE (2026-11-30). This counted EVERY table with COUNT(*), r included, on
+    // each visit to the DB tool: 10-19 s per big yad2 table, minutes in all, on the one connection
+    // capture needs. MAX(rowid) is one b-tree seek: tables up to STATUS_EXACT_MAX_ROWID still get an
+    // exact COUNT(*) (a cheap scan), bigger ones show MAX(rowid) marked approximate (it also counts
+    // deleted rows). Tables WITHOUT ROWID have no cheap size bound at all (yad2_effort_item_day is one, and a
+    // COUNT(*) of it took 8 s), so they are not counted: tableCounts null, shown as "not counted".
+    const STATUS_EXACT_MAX_ROWID = 100000;
     for (const row of tableResult.rows) {
       const name = String(row.tablename);
       try {
+        let top = null;
+        try { top = Number((await db.query(`SELECT MAX(rowid) AS m FROM "${name}"`)).rows[0]?.m) || 0; } catch { /* WITHOUT ROWID */ }
+        if (top == null) { tableCounts[name] = null; continue; }
+        if (top > STATUS_EXACT_MAX_ROWID) {
+          tableCounts[name] = top;
+          tableApprox[name] = true;
+          continue;
+        }
         const r = await db.query(`SELECT COUNT(*) AS c FROM "${name}"`);
         tableCounts[name] = Number(r.rows[0]?.c) || 0;
       } catch (e) {
@@ -1719,6 +1735,7 @@ async function getStatus() {
     dbState: 'online',
     opfsUsage,
     tableCounts,
+    tableApprox,
     ...(Object.keys(tableErrors).length > 0 ? { tableErrors } : {}),
   };
 }

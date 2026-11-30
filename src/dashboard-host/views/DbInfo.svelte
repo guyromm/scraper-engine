@@ -261,8 +261,10 @@
           {#each Object.entries(status.tableCounts || {}) as [name, count]}
             <tr>
               <td>{name}</td>
-              <td class="num" class:err={count < 0}>
-                {count < 0 ? `ERR: ${status.tableErrors?.[name] || 'unknown'}` : count.toLocaleString()}
+              <td class="num" class:err={count != null && count < 0}
+                  title={count == null ? 'Table without a rowid: no cheap size bound, so it is not counted (a full count would hold the DB).'
+                    : status.tableApprox?.[name] ? 'Max rowid, not an exact count (includes deleted rows). Big tables are not counted in full: it would hold the DB.' : ''}>
+                {count == null ? 'not counted' : count < 0 ? `ERR: ${status.tableErrors?.[name] || 'unknown'}` : (status.tableApprox?.[name] ? '≈ ' : '') + count.toLocaleString()}
               </td>
             </tr>
           {/each}
