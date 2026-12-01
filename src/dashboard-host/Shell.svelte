@@ -16,6 +16,7 @@
   import { readViewKey, writeViewKey } from './lib/view-state.js';
   import ConfigTab from './views/ConfigTab.svelte';
   import EngineOverview from './views/EngineOverview.svelte';
+  import AppLogs from './views/AppLogs.svelte';
   import LlmView from './views/LlmView.svelte';
 
   const KINDS = [
@@ -575,6 +576,8 @@
         {/key}
       {:else if active.tab === 'p2p'}
         {#key active.scope}<SnapshotsView scope={prefixOf[active.scope]} only={['network']} />{/key}
+      {:else if active.tab === 'logs' && prefixOf[active.scope] != null}
+        {#key active.scope}<AppLogs slug={active.scope} prefix={prefixOf[active.scope]} />{/key}
       {:else if active.tab === 'targets' && appPanels('targets').length}
         {#if appPanels('targets').length > 1}
           <div class="data-subs">{#each appPanels('targets') as p, i (p.id)}<button class="panel" class:on={framePanel === `targets:${p.id}`} onclick={() => pickTargetsSub(p.id)}>{p.label || p.id}</button>{/each}</div>
