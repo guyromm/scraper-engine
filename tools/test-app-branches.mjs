@@ -115,5 +115,20 @@ const b8 = await exportBundle(dev, 'app'); b8.head = D2;
 await cloneScraper(cl, b8, 'app2', { fork: true });
 ok(installedOf(cl, 'app2') === M2 && !('refs/heads/dev' in refsOf(cl, 'app2')), 'clone runs the peer\'s master, without its dev');
 
+// 9. ENGINE: a peer BEHIND us never moves our branch back nor our HEAD (2026-12-01). Our own push moved ext-sqlite to M2
+// while installed_sha stayed M1; the peer runs M1 with HEAD -> master. Before the fix its bundle put ext-sqlite back to M1.
+const eOurs = mkdb(), ePeer = mkdb();
+await seedStore(eOurs, 'engine', [['refs/heads/ext-sqlite', M2], ['HEAD', 'ref: refs/heads/ext-sqlite']], M1);
+await seedStore(ePeer, 'engine', [['refs/heads/ext-sqlite', M1], ['refs/heads/master', M1], ['HEAD', 'ref: refs/heads/master']], M1);
+await importBundle(eOurs, await exportBundle(ePeer, 'engine'));
+ok(refsOf(eOurs, 'engine')['refs/heads/ext-sqlite'] === M2, `engine: a behind peer leaves our ext-sqlite at M2 (got ${String(refsOf(eOurs, 'engine')['refs/heads/ext-sqlite']).slice(0, 7)})`);
+ok(refsOf(eOurs, 'engine').HEAD === 'ref: refs/heads/ext-sqlite', `engine: our HEAD symref is not taken from the peer (got ${refsOf(eOurs, 'engine').HEAD})`);
+// ...and a peer AHEAD still fast-forwards us.
+const eBehind = mkdb(), eAhead = mkdb();
+await seedStore(eBehind, 'engine', [['refs/heads/ext-sqlite', M1], ['HEAD', 'ref: refs/heads/ext-sqlite']], M1);
+await seedStore(eAhead, 'engine', [['refs/heads/ext-sqlite', M2], ['HEAD', 'ref: refs/heads/ext-sqlite']], M2);
+await importBundle(eBehind, await exportBundle(eAhead, 'engine'));
+ok(refsOf(eBehind, 'engine')['refs/heads/ext-sqlite'] === M2 && installedOf(eBehind, 'engine') === M2, `engine: a peer ahead fast-forwards ext-sqlite and installed (got ${String(refsOf(eBehind, 'engine')['refs/heads/ext-sqlite']).slice(0, 7)} / ${String(installedOf(eBehind, 'engine')).slice(0, 7)})`);
+
 console.log(`${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
