@@ -21,6 +21,12 @@
     let baseUrl = '';
     let appState = {};       // URL-persisted UI substate the host handed us on init (selected chat, filters…)
     const appStateListeners = [];   // fired when the host reports an EXTERNAL appState change (Back/Forward)
+    // APP PANELS (#431 step 3): the engine shows an app's manifest.dashboard.panels as sub-tabs of its screen kinds and
+    // tells the app which one is on screen ('<kind>:<id>', e.g. 'data:listings'; null = the whole dashboard). Engine-owned
+    // and read-only, on its own channel: appState.set() replaces the substate, so a panel kept there would be dropped
+    // by any app that sets state without spreading it.
+    let panel = null;
+    const panelListeners = [];
     let permalinkBase = '';  // absolute top-frame URL (minus hash) for building shareable deep-links
     let inited = false;      // guards against a 2nd 'init' re-eval'ing the bundle (⇒ double mount)
 
@@ -57,6 +63,9 @@
         // Register a callback fired when the URL state changes EXTERNALLY (browser Back/Forward) so the
         // app can repaint to that place. The callback gets the new appState object.
         onChange(fn) { if (typeof fn === 'function') appStateListeners.push(fn); },
+        // The panel on screen ('<kind>:<id>') or null, and a callback for when the engine switches it.
+        panel() { return panel; },
+        onPanel(fn) { if (typeof fn === 'function') panelListeners.push(fn); },
         // Build a shareable absolute permalink to the app's own deep state (app id auto-included).
         permalink(state) {
           const params = new URLSearchParams({ app: manifest?.scraperId || manifest?.name || '', ...(state || {}) });
@@ -83,6 +92,7 @@
         manifest = d.manifest || {};
         baseUrl = d.baseUrl || '';
         appState = d.appState || {};   // URL-persisted UI substate to restore (selected chat, filters…)
+        panel = d.panel || null;
         permalinkBase = d.permalinkBase || '';
         window.chrome = chromeShim;
         try {
@@ -101,6 +111,13 @@
       } else if (d.kind === 'appstate') {
         // The URL state changed externally (browser Back/Forward). Update + notify the app to repaint.
         appState = d.appState || {};
+        for (const fn of appStateListeners) { try { fn({ ...appState }); } catch {} }
+      } else if (d.kind === 'panel') {
+        // The engine switched panels within this app (same iframe, no reload): the new panel and the substate it opens
+        // with. Panel listeners first, then the appState listeners, so an app that only re-reads its state repaints too.
+        panel = d.panel || null;
+        appState = d.appState || {};
+        for (const fn of panelListeners) { try { fn(panel); } catch {} }
         for (const fn of appStateListeners) { try { fn({ ...appState }); } catch {} }
       }
     });
