@@ -2812,6 +2812,10 @@ async function handleLaunchWorkerTabs(msg, sendResponse) {
     //     self-drive tabs (configurable worker count), each with a distinct _wi index, so we match
     //     on BOTH the marker key AND the _wi index — otherwise all N would collapse onto one tab.
     const tabByWorker = new Map();
+    // Tabs taken over by the lone-tab fallback below (no marker, not a known worker id): e.g. a LinkedIn tab a person
+    // opened. They get the worker URL, or the collector (which only acts on a marked tab) never runs there (2026-12-01).
+    // Only these: a known worker that lost its marker on a permalink is never touched (see the reload note below).
+    const adoptedUnmarked = new Set();
     const selfDriveIds = workers.filter(w => typeof w.worker === 'string' && w.worker.startsWith('self:')).map(w => w.worker);
     for (const tab of existingTabs) {
       try {
@@ -2858,7 +2862,7 @@ async function handleLaunchWorkerTabs(msg, sendResponse) {
         if (!host) continue;
         const sameSlotUnmatched = selfDriveIds.filter(x => !tabByWorker.has(x) && (() => { try { return new URL(workers.find(w => w.worker === x)?.url || '').hostname === host; } catch { return false; } })());
         const onHost = existingTabs.filter(t => { try { return !assigned.has(t.id) && new URL(t.url).hostname === host; } catch { return false; } });
-        if (sameSlotUnmatched.length === 1 && onHost.length === 1) { tabByWorker.set(id, onHost[0]); assigned.add(onHost[0].id); }
+        if (sameSlotUnmatched.length === 1 && onHost.length === 1) { tabByWorker.set(id, onHost[0]); assigned.add(onHost[0].id); adoptedUnmarked.add(onHost[0].id); }
       }
     }
 
@@ -2903,6 +2907,14 @@ async function handleLaunchWorkerTabs(msg, sendResponse) {
         // registerCollectors path, which reloads tabs itself.
         reused++;
         tabId = existing.id;
+        if (adoptedUnmarked.has(existing.id)) {
+          try {
+            const sameDoc = String(existing.url || '').split('#')[0] === String(url).split('#')[0];
+            await chrome.tabs.update(existing.id, { url });
+            if (sameDoc) await chrome.tabs.reload(existing.id);   // a hash-only change loads no new document
+            console.warn(`[background] adopted an unmarked tab as ${worker}: gave it the worker URL`);
+          } catch (e) { console.warn('[background] could not mark the adopted tab:', e?.message); }
+        }
       } else {
         const t = await chrome.tabs.create({ url, active: false });
         launched++;
