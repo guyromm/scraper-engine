@@ -651,6 +651,8 @@ export async function importBundle(db, bundle, { sourceKind = 'peer', sourceRef 
   const { objImported, totalObjects } = await importObjectsAndRefs(db, scraperId, bundle.objects, appRefs);
 
   let engineNotForward = false;
+  const refsKept = [];   // refs the per-ref check put back (reported in the worker's 'imported bundle' log line)
+  let refCheckError = null;
   // PER-REF FORWARD-ONLY (2026-12-01). The check below compares the peer's head with our installed_sha only. Our own
   // pushes move a branch (ext-sqlite) without moving installed_sha when the store's HEAD names another branch, and a
   // peer's bundle also carries its HEAD symref. So a peer behind us (its head == our stale installed_sha) skipped the
@@ -674,9 +676,14 @@ export async function importBundle(db, bundle, { sourceKind = 'peer', sourceRef 
         if (!forward) {
           await db.query(`UPDATE scraper_git_ref SET sha = $3 WHERE scraper_id = $1 AND ref = $2`, [scraperId, r.ref, old]);
           if (r.ref !== 'HEAD') engineNotForward = true;
+          refsKept.push(`${r.ref} kept ${String(old).slice(0, 8)} (peer ${String(r.sha).slice(0, 8)})`);
         }
       }
-    } catch { /* ancestry unknown → the installed_sha check and the head-closure guard below still apply */ }
+    } catch (e) {
+      // ancestry unknown → the installed_sha check and the head-closure guard below still apply; but say so (a silent
+      // failure here let a behind peer move a ref back, 2026-12-01).
+      refCheckError = String(e?.message || e).slice(0, 200);
+    }
   }
   if (slug === 'engine' && head && engPrevHead && engPrevHead !== head && engPrevRefs) {
     try {
@@ -741,7 +748,7 @@ export async function importBundle(db, bundle, { sourceKind = 'peer', sourceRef 
       [effHead]
     );
   }
-  return { scraperId, slug, objImported, totalObjects, head: effHead, headTruncated: !!head && !headUsable, newlyRegistered };
+  return { scraperId, slug, objImported, totalObjects, head: effHead, headTruncated: !!head && !headUsable, newlyRegistered, refsKept, refCheckError };
 }
 
 // GRAFTS (#185 plan 11.2, the B2 cutover): p2p_code_graft rows give a commit extra parents for the engine's ancestry

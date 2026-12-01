@@ -120,7 +120,8 @@ ok(installedOf(cl, 'app2') === M2 && !('refs/heads/dev' in refsOf(cl, 'app2')), 
 const eOurs = mkdb(), ePeer = mkdb();
 await seedStore(eOurs, 'engine', [['refs/heads/ext-sqlite', M2], ['HEAD', 'ref: refs/heads/ext-sqlite']], M1);
 await seedStore(ePeer, 'engine', [['refs/heads/ext-sqlite', M1], ['refs/heads/master', M1], ['HEAD', 'ref: refs/heads/master']], M1);
-await importBundle(eOurs, await exportBundle(ePeer, 'engine'));
+const r9 = await importBundle(eOurs, await exportBundle(ePeer, 'engine'));
+ok((r9.refsKept || []).some((x) => x.startsWith('refs/heads/ext-sqlite')) && !r9.refCheckError, `engine: the refused ref is reported (got ${JSON.stringify(r9.refsKept)} ${r9.refCheckError || ''})`);
 ok(refsOf(eOurs, 'engine')['refs/heads/ext-sqlite'] === M2, `engine: a behind peer leaves our ext-sqlite at M2 (got ${String(refsOf(eOurs, 'engine')['refs/heads/ext-sqlite']).slice(0, 7)})`);
 ok(refsOf(eOurs, 'engine').HEAD === 'ref: refs/heads/ext-sqlite', `engine: our HEAD symref is not taken from the peer (got ${refsOf(eOurs, 'engine').HEAD})`);
 // ...and a peer AHEAD still fast-forwards us.
