@@ -91,6 +91,14 @@ while true; do
     smin=$(( ( $(date +%s) - $(stat -c %Y "$seg") ) / 60 ))
     [ "$smin" -gt "$RB_MAX_MIN" ] && P+=("r backup STALLED: newest segment ${smin}min old ($(basename "$seg"))")
   fi
+  # OFFLOAD LAG (2026-12-01): the newest segment being fresh says the backup is WRITTEN, not that it LEFT the host. A
+  # segment still local more than a day past rbackupKeepLocalH means rbackup-offload is not moving them (it ran 7 days
+  # finding nothing while 1,235 segments waited, and nothing alarmed). Only when an offload remote is configured.
+  if [ -n "$(node -e 'try{const c=require(process.argv[1]);if(c.rbackupRemote)console.log(1)}catch{}' "$DIR/.dev-instance.json" 2>/dev/null)" ]; then
+    keep_h=$(node -e 'try{console.log(require(process.argv[1]).rbackupKeepLocalH||48)}catch{console.log(48)}' "$DIR/.dev-instance.json" 2>/dev/null)
+    rb_old=$(find -H "$RB_DIR" -maxdepth 1 -type f -name 'r-backup-*.jsonl.zst' -mmin +$(( (${keep_h:-48} + 24) * 60 )) 2>/dev/null | wc -l)
+    [ "$rb_old" -gt 0 ] && P+=("r backup OFFLOAD STALLED: $rb_old segment(s) still local more than $(( ${keep_h:-48} + 24 ))h after writing (rbackup-offload should have moved them to the box)")
+  fi
   [ "$dbup" = 1 ] && rmax=$(q "SELECT MAX(id) FROM r") || rmax=""; rwm=$(q "SELECT value FROM _meta WHERE key='r_backup_last_id'")
   if [ -n "$rmax" ] && [ -n "$rwm" ] && [ $(( rmax - rwm )) -gt "$RB_MAX_LAG" ] 2>/dev/null; then
     P+=("r backup LAGGING: watermark $rwm vs r max $rmax ($(( rmax - rwm )) captures not backed up)")
