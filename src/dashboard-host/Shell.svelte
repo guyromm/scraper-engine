@@ -15,6 +15,7 @@
   import TableBrowser from './lib/TableBrowser.svelte';
   import { readViewKey, writeViewKey } from './lib/view-state.js';
   import ConfigTab from './views/ConfigTab.svelte';
+  import EngineOverview from './views/EngineOverview.svelte';
   import LlmView from './views/LlmView.svelte';
 
   const KINDS = [
@@ -527,9 +528,10 @@
       {:else if active.id === 'db'}<DbInfo />
       {:else if active.id === 'assistant'}<LlmView />{/if}
     {:else if active?.kind === 'tab' && active.scope === 'engine'}
-      {#if active.tab === 'overview' || active.tab === 'targets'}
-        <!-- Step 1: no engine-wide Overview / Targets screen yet (steps 5 and 4). Each app's targets and status are on
-             its own Overview for now. -->
+      {#if active.tab === 'overview'}
+        <EngineOverview onOpenApp={(slug) => pick({ kind: 'tab', scope: slug, tab: 'overview' })} />
+      {:else if active.tab === 'targets'}
+        <!-- No engine-wide Targets screen yet (step 4's engine table). Each app's targets are on its own Targets tab. -->
         <div class="pending-kind">
           <h2>{active.tab === 'overview' ? 'Overview' : 'Targets'} (all apps)</h2>
           <p>The engine-wide {active.tab === 'overview' ? 'overview' : 'targets and queues'} screen comes in a later step. For now, each app's {active.tab === 'overview' ? 'status' : 'targets and queues'} are on its own Overview:</p>
