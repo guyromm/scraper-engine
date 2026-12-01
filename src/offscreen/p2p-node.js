@@ -337,6 +337,12 @@ const ROOM_CONFIG = {
       // and P2P between them stopped. Two more relays on other operators, so one blocked operator can't cut a peer off.
       'wss://relay.primal.net',
       'wss://offchain.pub',
+      // ADDED 2026-12-01: from ~09:00Z one dev host shared NO working relay with the other. Probed from that host with a
+      // signed ephemeral event (publish + read back): nos.lol unreachable, relay.snort.social HTTP 503, offchain.pub
+      // "Policy violated and pubkey is not in our web of trust", relay.primal.net open but never answering. These two
+      // accepted and echoed the event. Additive: peers on the old list still share its relays with peers on this one.
+      'wss://relay.nostr.net',
+      'wss://nostr.bitcoiner.social',
     ],
   },
   // Use rtcConfig (spreads onto RTCPeerConnection constructor) so both STUN
