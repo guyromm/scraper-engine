@@ -66,20 +66,24 @@ function portsFromProcesses() {
   let pids;
   try { pids = readdirSync('/proc').filter(p => /^\d+$/.test(p)); }
   catch { return []; }  // non-Linux or no /proc available
-  const ports = [];
+  const ports = [], sidePorts = new Set();
   for (const pid of pids) {
     let cmd;
     try { cmd = readFileSync(`/proc/${pid}/cmdline`, 'utf8'); }
     catch { continue; }
     if (!cmd.includes('chrome')) continue;
+    const m = cmd.match(/--remote-debugging-port=(\d+)/);
+    if (!m) continue;
+    const n = Number(m[1]);
     // A SIDE INSTANCE (e.g. tmux.sh chrome-tiktok, its own small DB) is never the main DB: while the main Chrome is
     // down (every build) this fallback would otherwise hand its DB to a monitor, which would read its tiny r as a
-    // WIPED main DB. Reach it only with an explicit CDP_PORT.
-    if (cmd.includes('--scraper-engine-side-instance')) continue;
-    const m = cmd.match(/--remote-debugging-port=(\d+)/);
-    if (m) { const n = Number(m[1]); if (!ports.includes(n)) ports.push(n); }
+    // WIPED main DB. Reach it only with an explicit CDP_PORT. Exclude the PORT, not just the flagged process: other
+    // processes of that Chrome carry --remote-debugging-port without the flag, and one of them leaked 9226 to
+    // feed-yield-monitor during a main restart (12-01: "yad2_effort_daily missing" on the TikTok DB).
+    if (cmd.includes('--scraper-engine-side-instance')) { sidePorts.add(n); continue; }
+    if (!ports.includes(n)) ports.push(n);
   }
-  return ports;
+  return ports.filter((n) => !sidePorts.has(n));
 }
 
 // ---- CDP helpers (no deps, uses built-in WebSocket) ----
