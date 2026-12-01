@@ -32,6 +32,7 @@ import { appMigrationStatusFor, appMigrationConsent, appMigrateDownFor } from '.
 import { updateCandidate, listUpdateCandidates, keepCandidate, purgeCandidate, isIgnoredUpdate } from '../db/update-candidates.js';
 import { checkoutScraper, checkoutScraperWithGit, instantiateScraper, exportBundle, importBundle, repoSummary, objectIndex, exportBundlePlan, exportObjects, importObjectsPart, exportGraph, analyzeGenealogy, cloneScraper, mergeScraper, finalizeMerge, fetchPeerAsBranch, recordCodeEvent, missingCommits, headContains } from '../db/scraper-git.js';
 import { enabledScraperRuntimes } from './scraper-runtime.js';
+import { describeMeta, findDecl, checkValue } from './meta-keys.js';
 import { initConfigIo, listConfigEntities, exportConfig, analyzeImport, applyImport } from './config-io.js';
 import { gatherLlmTools, runLlmTool } from './llm-tools.js';
 import { initScheduler, runSnapshotNow, runCleanupNow, backfillOpChunk, backfillRAttrChunk, rollupRVolumeChunk } from './scheduler.js';
@@ -1186,6 +1187,56 @@ self.onmessage = async (e) => {
         } else {
           result = await applyImport(db, appSlugs, payload.decisions || []);
         }
+        break;
+      }
+
+      case 'config:meta-list':
+      case 'config:meta-set':
+      case 'config:meta-clear': {
+        // _meta SETTINGS EDITOR (#431 step 6; see meta-keys.js). The worker decides what the page may see: secret values
+        // never leave it, long values go as a preview. Writes only to DECLARED, non-state keys (clear only to clearable
+        // ones), type-checked, and each one goes in app_log with who made it (the page passes who: 'ui'; an agent
+        // using tools/ext-msg.mjs should pass who: 'agent:<name>').
+        const rts = await enabledScraperRuntimes(db);
+        const apps = rts.map((rt) => ({ slug: rt.slug, prefix: rt.manifest?.tablePrefix || '',
+                                         decls: Array.isArray(rt.manifest?.raw?.config?.keys) ? rt.manifest.raw.config.keys : [] }));
+        const ownerOf = (key) => apps.find((a) => a.prefix && key.startsWith(a.prefix)) || null;
+        if (type === 'config:meta-list') {
+          const scope = String(payload?.scope || 'engine');
+          const app = scope === 'engine' ? null : apps.find((a) => a.slug === scope);
+          if (scope !== 'engine' && !app) throw new Error(`unknown app scope '${scope}'`);
+          const r = await db.query(`SELECT key, substr(value, 1, 20000) AS value, length(value) AS len FROM _meta ORDER BY key`);
+          const rows = [];
+          for (const x of r.rows) {
+            const owner = ownerOf(x.key);
+            if (app ? owner?.slug !== app.slug : !!owner) continue;
+            const d = describeMeta(x.key, x.value, owner?.decls || []);
+            d.length = Number(x.len) || 0;
+            rows.push(d);
+          }
+          result = { scope, rows };
+          break;
+        }
+        const key = String(payload?.key || '');
+        const owner = ownerOf(key);
+        const decl = findDecl(key, owner?.decls || []);
+        const who = String(payload?.who || 'unknown').slice(0, 60);
+        const old = (await db.query(`SELECT value FROM _meta WHERE key = $1`, [key])).rows[0]?.value ?? null;
+        const shown = (v) => (decl?.secret || describeMeta(key, v, owner?.decls || []).hidden) ? '‹hidden›' : (v == null ? '(unset)' : String(v).slice(0, 200));
+        if (type === 'config:meta-clear') {
+          if (!decl?.clearable) throw new Error(`${key} is not a clearable flag`);
+          await db.query(`DELETE FROM _meta WHERE key = $1`, [key]);
+          logEvent({ source: 'config', event: 'config.meta_clear', msg: `${key} cleared by ${who} (was ${shown(old)})`, fields: { key, who } });
+          result = { ok: true, key, cleared: true };
+          break;
+        }
+        if (!decl) throw new Error(`${key} is not declared: undeclared keys are read-only`);
+        if (decl.kind === 'state') throw new Error(`${key} is runtime state: editing it by hand skips or repeats work`);
+        const chk = checkValue(decl, payload?.value);
+        if (!chk.ok) throw new Error(`${key}: ${chk.error}`);
+        await db.query(`INSERT INTO _meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, [key, chk.value]);
+        logEvent({ source: 'config', event: 'config.meta_set', msg: `${key} set by ${who}: ${shown(old)} -> ${shown(chk.value)}`, fields: { key, who } });
+        result = { ok: true, key };
         break;
       }
 

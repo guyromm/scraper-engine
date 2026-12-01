@@ -17,6 +17,7 @@
   import ConfigTab from './views/ConfigTab.svelte';
   import EngineOverview from './views/EngineOverview.svelte';
   import AppLogs from './views/AppLogs.svelte';
+  import MetaEditor from './views/MetaEditor.svelte';
   import LlmView from './views/LlmView.svelte';
 
   const KINDS = [
@@ -576,6 +577,8 @@
         {/key}
       {:else if active.tab === 'p2p'}
         {#key active.scope}<SnapshotsView scope={prefixOf[active.scope]} only={['network']} />{/key}
+      {:else if active.tab === 'config'}
+        {#key active.scope}<MetaEditor scope={active.scope} />{/key}
       {:else if active.tab === 'logs' && prefixOf[active.scope] != null}
         {#key active.scope}<AppLogs slug={active.scope} prefix={prefixOf[active.scope]} />{/key}
       {:else if active.tab === 'targets' && appPanels('targets').length}
