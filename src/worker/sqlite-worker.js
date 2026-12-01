@@ -1189,6 +1189,69 @@ self.onmessage = async (e) => {
         break;
       }
 
+      case 'scraper:overview': {
+        // ENGINE OVERVIEW (#431 step 5, contract agreed with dev-a in board thread 6097): one row per enabled app, from
+        // cheap reads only (constraint 1: never a COUNT/GROUP over a big table on open).
+        // - lastCapture: MAX(observedAt) of each app snapshot table whose index LEADS with observedAt (one seek each).
+        //   Liveness, not yield: rule-2 tables keep a row per sighting, so it moves on every re-visit.
+        // - yield: manifest.overview.yield entries. {rollup, kind:'counter'}: a cumulative metric the app writes to
+        //   <prefix>queue_stats_ts, read by (metric, at) seeks; today = latest - last before 00:00 UTC, yesterday the
+        //   same a day back, a negative difference (dedupe, rebuild) is null ('?'). {sql}: one row {today, yesterday}
+        //   from a small table, timed. Gauges (pages_due…) are never diffed.
+        // - wall (_meta <prefix>wall), autocollect / worker count (collection.autocollectKey / workerCountKey) and
+        //   the worker-tab marker; the page counts the open tabs itself (chrome.tabs).
+        const meta = async (k) => (k ? (await db.query(`SELECT value FROM _meta WHERE key = $1`, [k])).rows[0]?.value ?? null : null);
+        const hasTable = async (t) => (await db.query(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = $1`, [t])).rows.length > 0;
+        await refreshSnapshotTables(db);   // the app -> tables map, from the current manifests (as snap:tables does)
+        const keyMeta = new Map(snapshotTablesKeyMeta().map((m) => [m.name, m]));
+        const byApp = snapshotTablesByApp();
+        const apps = [];
+        for (const rt of await enabledScraperRuntimes(db)) {
+          const raw = rt.manifest?.raw || {};
+          const prefix = rt.manifest?.tablePrefix || '';
+          const row = { slug: rt.slug, prefix, lastCapture: null, yield: [], wall: null, autocollect: null, workerCount: null,
+                        workerHash: raw.collection?.workerHash || null };
+          for (const t of (byApp.find((a) => a.prefix === prefix)?.tables || [])) {
+            const obs = keyMeta.get(t)?.observedAt || 'seen_at';
+            const led = (await db.query(`SELECT 1 AS x FROM pragma_index_list($1) il, pragma_index_info(il.name) ii
+                                         WHERE il.partial = 0 AND ii.seqno = 0 AND ii.name = $2 LIMIT 1`, [t, obs])).rows.length > 0;
+            if (!led) continue;
+            const m = (await db.query(`SELECT MAX("${obs}") AS m FROM "${t}"`)).rows[0]?.m;
+            if (m && (!row.lastCapture || String(m) > String(row.lastCapture))) row.lastCapture = String(m);
+          }
+          const statsTable = `${prefix}queue_stats_ts`;
+          const haveStats = prefix && await hasTable(statsTable);
+          for (const y of (Array.isArray(raw.overview?.yield) ? raw.overview.yield : [])) {
+            const out = { label: String(y?.label || y?.rollup || 'yield'), today: null, yesterday: null, ms: null, error: null };
+            const t0 = Date.now();
+            try {
+              if (y?.rollup && y.kind === 'counter' && haveStats) {
+                const at = async (before) => (await db.query(
+                  `SELECT value FROM "${statsTable}" WHERE metric = $1${before ? ` AND at < ${before}` : ''} ORDER BY at DESC LIMIT 1`,
+                  [String(y.rollup)])).rows[0]?.value;
+                const now = await at(null), d0 = await at(`date('now')`), d1 = await at(`date('now', '-1 day')`);
+                const diff = (a, b) => (a == null || b == null || Number(a) < Number(b)) ? null : Number(a) - Number(b);
+                out.today = diff(now, d0); out.yesterday = diff(d0, d1);
+              } else if (y?.sql) {
+                const r0 = (await db.query(String(y.sql))).rows[0] || {};
+                out.today = r0.today ?? null; out.yesterday = r0.yesterday ?? null;
+              } else out.error = 'not a counter rollup or sql';
+            } catch (e) { out.error = String(e.message || e).slice(0, 160); }
+            out.ms = Date.now() - t0;
+            row.yield.push(out);
+          }
+          try { row.wall = JSON.parse(await meta(`${prefix}wall`) || 'null'); } catch { row.wall = { raw: true }; }
+          const ac = await meta(raw.collection?.autocollectKey);
+          row.autocollect = ac == null ? null : (ac === '1' || ac === 'true');
+          const wc = await meta(raw.collection?.workerCountKey);
+          row.workerCount = raw.collection?.workerCountKey ? (Number(wc) || 1) : null;
+          apps.push(row);
+        }
+        result = { now: new Date().toISOString(), apps,
+                   build: await meta('running_build_sha'), migrationBlocked: await meta('engine_migration_blocked') };
+        break;
+      }
+
       case 'scraper:list-summaries': {
         // Repo summaries for all registered repos. 'engine' is the RUNTIME's own repo (for
         // autoupdate/genealogy), NOT an installable app — flag it isEngine:true so the UI
