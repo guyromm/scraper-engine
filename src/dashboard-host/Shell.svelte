@@ -47,6 +47,14 @@
       : readViewKey('dsub', ['tables', 'snapshot', 'transfer'], TRANSFER_SUBTABS.includes(oldStab) ? 'transfer' : 'tables');
   }
   let dataSub = $state(dataSubFromHash());
+  // TARGETS tab at app scope (#431 step 4): the app's manifest.dashboard.panels.targets, picked by tsub (first by default).
+  let targetsSub = $state(hashParams().get('tsub') || '');
+  // A targets panel: a screen change, so PUSH, like pickDataSub; the panel effect then applies the panel's state.
+  function pickTargetsSub(id) {
+    const h = hashParams(); h.set('tsub', id);
+    history.pushState(null, '', location.href.split('#')[0] + '#/?' + h.toString());
+    targetsSub = id;
+  }
   function pickDataSub(id) {
     if (!String(id).startsWith('app:')) { dataSub = id; writeViewKey('dsub', id === 'tables' ? null : id); return; }
     // An app panel: a screen change, so PUSH (Back returns to the previous sub-tab), and the app substate becomes the
@@ -90,7 +98,7 @@
   // survives a full page reload and hand back to the app on init. `app`/`eview` are the pre-#431 keys, still reserved
   // so a legacy link is never mistaken for app substate.
   // dsub (the Data sub-tab, incl. an app panel) is the engine's: the app substate written by writeAppState must not drop it.
-  const HOST_KEYS = new Set(['scope', 'tab', 'tool', 'app', 'eview', 'dsub']);
+  const HOST_KEYS = new Set(['scope', 'tab', 'tool', 'app', 'eview', 'dsub', 'tsub']);
   function hashParams() { return new URLSearchParams((location.hash || '').replace(/^#\/?\??/, '')); }
 
   // OLD LINKS -> NEW PLACES (doc:ext-ui-review section 3). Returns the rewritten params, or null when the hash has no
@@ -146,9 +154,29 @@
     if (!appScopeOf(a)) return undefined;
     if (a.tab === 'overview') { const o = appPanels('overview')[0]; return o ? `overview:${o.id}` : null; }
     if (a.tab === 'data' && String(sub).startsWith('app:')) return `data:${String(sub).slice(4)}`;
+    if (a.tab === 'targets') {
+      const ps = appPanels('targets');
+      if (!ps.length) return undefined;
+      return `targets:${(ps.find((p) => p.id === targetsSub) || ps[0]).id}`;
+    }
     return undefined;
   }
-  const framePanel = $derived(framePanelFor(active, dataSub));
+  const framePanel = $derived(framePanelFor(active, dataSub, targetsSub));
+  // A panel comes on screen (a sub-tab click, a tab switch, Back): the app substate must be the panel's declared state
+  // for the keys it declares, or the app would show whatever view it last had under the new panel's name. Rewrites the
+  // substate only when a declared key differs (so filters set inside the panel survive), and REPLACES: the click or
+  // tab switch that brought the panel already pushed its history entry.
+  function applyPanelState(p) {
+    const [kind, id] = String(p || '').split(':');
+    const def = kind && appPanels(kind).find((x) => x.id === id);
+    const want = def?.state || {};
+    const cur = getAppState();
+    if (!Object.keys(want).some((k) => String(cur[k] ?? '') !== String(want[k] ?? ''))) return;
+    const h = hashParams();
+    for (const k of [...h.keys()]) if (!HOST_KEYS.has(k)) h.delete(k);
+    for (const [k, v] of Object.entries(want)) if (v != null && v !== '' && typeof v !== 'object') h.set(k, String(v));
+    history.replaceState(null, '', location.href.split('#')[0] + '#/?' + h.toString());
+  }
   let frameWanted = $state(false);     // set once this scope needed the frame; cleared on a scope change
   // Kept for the callers that ask "which app's dashboard is on screen" (open-appstate, hot reload).
   const appOnScreen = (a) => (appScopeOf(a) && framePanelFor(a, dataSub) !== undefined) ? a.scope : null;
@@ -201,6 +229,7 @@
   function onPopState() {
     active = getHash() || defaultActive();
     dataSub = dataSubFromHash();
+    targetsSub = hashParams().get('tsub') || '';
     try { iframeEl?.contentWindow?.postMessage({ __appdash: true, kind: 'appstate', appState: getAppState() }, '*'); } catch {}
   }
 
@@ -362,7 +391,7 @@
   onMount(async () => {
     window.addEventListener('message', onMessage);
     chrome.runtime.onMessage.addListener(onRuntimeMsg);
-    window.addEventListener('hashchange', () => { active = getHash() || defaultActive(); dataSub = dataSubFromHash(); });
+    window.addEventListener('hashchange', () => { active = getHash() || defaultActive(); dataSub = dataSubFromHash(); targetsSub = hashParams().get('tsub') || ''; });
     window.addEventListener('popstate', onPopState);   // browser Back/Forward through our pushState entries
     await loadApps();
     loadPrefixes();
@@ -429,9 +458,10 @@
   $effect(() => {
     const p = framePanel;
     if (p === undefined) return;
-    if (!frameWanted) { frameWanted = true; lastPanelSent = p; return; }   // init will carry it
+    if (!frameWanted) { applyPanelState(p); frameWanted = true; lastPanelSent = p; return; }   // init will carry it
     if (p === lastPanelSent) return;
     lastPanelSent = p;
+    applyPanelState(p);
     try { iframeEl?.contentWindow?.postMessage({ __appdash: true, kind: 'panel', panel: p, appState: getAppState() }, '*'); } catch {}
   });
 
@@ -538,6 +568,12 @@
         {/key}
       {:else if active.tab === 'p2p'}
         {#key active.scope}<SnapshotsView scope={prefixOf[active.scope]} only={['network']} />{/key}
+      {:else if active.tab === 'targets' && appPanels('targets').length}
+        {#if appPanels('targets').length > 1}
+          <div class="data-subs">{#each appPanels('targets') as p, i (p.id)}<button class="panel" class:on={framePanel === `targets:${p.id}`} onclick={() => pickTargetsSub(p.id)}>{p.label || p.id}</button>{/each}</div>
+        {/if}
+        {#if dashError}<div class="no-dash"><p><strong>{active.scope}</strong>'s dashboard didn't load: {dashError}</p></div>{/if}
+        <!-- the app frame below shows the targets panel -->
       {:else}
         <!-- Step 1: Targets / Config / Logs per app come in later steps (4 and 6). -->
         <div class="pending-kind">
@@ -551,7 +587,7 @@
     {#if appScopeOf(active) && frameWanted && !dashError}
       {#key active.scope + ':' + dashReloadNonce}
         <iframe bind:this={iframeEl} title="app dashboard" src="sandbox.html" class="app-frame"
-          class:in-subtab={active.tab === 'data'} class:hidden-frame={framePanel === undefined}></iframe>
+          class:in-subtab={active.tab === 'data' || (active.tab === 'targets' && appPanels('targets').length > 1)} class:hidden-frame={framePanel === undefined}></iframe>
       {/key}
     {/if}
   </main>
