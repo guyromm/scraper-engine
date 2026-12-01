@@ -4013,7 +4013,7 @@ function computeDownloadQueue() {
   const doneOrStaged = { has: (ih) => rangeDone.has(ih) || rangeStaged.has(ih) };
   const sel = selectRangeDownloads({ peers: rangePeers, rangeDone: doneOrStaged, pairAnalysis, inFlightTF,
     attempted: rangeAttempted, warmAsked: rangeWarmAsked, resumable: new Set(_resumable ? _resumable.keys() : []),
-    tableCfg: getTableDlConfig, nowMs: now });
+    tableCfg: getTableDlConfig, nowMs: now, pairSettledNothingNew: (ih) => rangeDone.get(ih)?.verdict === 'nothing-new' });
   rangeWarmWanted = sel.warm;
   const backedOff = (c) => !c.boosted && (noDataStreak.get(String(c.seed.infohash || magnetInfoHash(c.seed.magnet) || '').toLowerCase())?.until || 0) > now;
   // Why each closed range is not starting now (the selector's skips, then the filters below). A range that passes all of

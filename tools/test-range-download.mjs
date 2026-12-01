@@ -33,6 +33,18 @@ const ids = (r) => r.candidates.map((c) => c.seed.id);
   eq('unlocked data before pending ids', ids(run({ peers: more, pairAnalysis })), [2, 5]);
 }
 
+// 1a. a data range whose ids pair has a final 'nothing-new' verdict is not pulled and not reported as waiting
+{
+  const peers = [{ peerId: 'A', rangeSeeds: [R(1, 'ids', 1, 100, 'i1', 'd1'), R(2, 'data', 1, 100, 'd1', 'i1')] }];
+  const rangeDone = new Map([['i1', { verdict: 'nothing-new' }]]);
+  const r = run({ peers, rangeDone, pairSettledNothingNew: (ih) => rangeDone.get(ih)?.verdict === 'nothing-new' });
+  eq('pair settled nothing-new: no candidate', ids(r), []);
+  eq('pair settled nothing-new: no wait', r.skipped.length, 0);
+  // a pair that is only being analysed (in rangeDone as staged, no verdict) still holds the data range back
+  const staged = { has: (ih) => ih === 'i1' };
+  eq('pair staged: data still waits', run({ peers, rangeDone: staged }).skipped.map((w) => w.reason), ['ids-pair-unanalysed']);
+}
+
 // 1b. smaller ranges before bigger ones (the big lane serializes them); equal sizes keep newest first
 {
   const peers = [{ peerId: 'A', rangeSeeds: [

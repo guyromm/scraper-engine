@@ -37,7 +37,7 @@ export const RANGE_DL_DEFAULTS = Object.freeze({
  *            cold-waiting | retry-clock | table-busy
  */
 export function selectRangeDownloads({ peers, rangeDone, pairAnalysis, inFlightTF = new Set(), attempted = new Map(),
-  warmAsked = new Map(), resumable = new Set(), tableCfg, nowMs, cfg = {} }) {
+  warmAsked = new Map(), resumable = new Set(), tableCfg, nowMs, cfg = {}, pairSettledNothingNew = () => false }) {
   const C = { ...RANGE_DL_DEFAULTS, ...cfg };
   const isDone = (ih) => !!ih && rangeDone.has(ih);
   const attemptKey = (peerId, s) => s.infohash || `${peerId}:${s.id}`;
@@ -76,6 +76,10 @@ export function selectRangeDownloads({ peers, rangeDone, pairAnalysis, inFlightT
     if (s.flavor === 'data') {
       // Its ids pair must be resolved as worth pulling. Done-as-nothing-new pairs never reach here (the caller marks
       // the data infohash done too); no analysis yet → wait for the ids range.
+      // Its ids pair already has a final 'nothing-new' verdict: the data range holds nothing to pull, whatever its own
+      // verdict says (2026-12-01: a dev instance held 35 such data ranges waiting forever as ids-pair-unanalysed; their
+      // verdicts predate recording the data pair, or the data seed was re-cut under a new infohash).
+      if (s.pairInfohash && pairSettledNothingNew(s.pairInfohash)) continue;
       const a = s.pairInfohash ? pairAnalysis.get(s.pairInfohash) : null;
       if (!a) { skip(peerId, s, 'ids-pair-unanalysed'); continue; }
       if (!(Number(a.diff) >= C.closedMinDiffRows)) continue;
