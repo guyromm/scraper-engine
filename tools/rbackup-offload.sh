@@ -52,7 +52,10 @@ while true; do
   while IFS= read -r -d '' f; do
     b=$(basename "$f")
     if [ ! -e "$STAGING/$PREFIX$b" ]; then ln "$f" "$STAGING/$PREFIX$b" && n=$((n+1)); fi
-  done < <(find "$SRC" -maxdepth 1 -type f -name '*.zst' -mmin +$(( KEEP_LOCAL_H * 60 )) -print0)
+  # -H: SRC may be a symlink to the real dir (an older default name kept as a link). Without it find lists the link itself,
+  # never a file under it, and this loop reported 'nothing to offload' for 7 days (11-24 to 12-01) while 1,235 segments
+  # waited.
+  done < <(find -H "$SRC" -maxdepth 1 -type f -name '*.zst' -mmin +$(( KEEP_LOCAL_H * 60 )) -print0)
   staged=$(find "$STAGING" -maxdepth 1 -type f | wc -l)
   if [ "$staged" -eq 0 ]; then say "ok: nothing older than ${KEEP_LOCAL_H}h to offload"; sleep "$INTERVAL"; continue; fi
   say "staged $staged segment(s) ($n new) — uploading to $REMOTE"
