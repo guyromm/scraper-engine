@@ -33,10 +33,14 @@
   ];
   const TOOL_IDS = TOOLS.map((t) => t.id);
   const DATA_SUBTABS = ['snapshot', 'dump', 'analyze', 'ingest'];
-  // DATA tab (#431 step 3a): 'tables' = the rowid-paged table browser, 'transfer' = the snapshot run + file transfer
-  // (the old Snapshots sub-tabs). In the URL as dsub; an old stab= link (snapshot/dump/analyze/ingest) opens transfer.
-  const DATA_SUBS = [{ id: 'tables', label: 'Tables' }, { id: 'transfer', label: 'Snapshot & transfer' }];
-  let dataSub = $state(readViewKey('dsub', ['tables', 'transfer'], hashParams().has('stab') ? 'transfer' : 'tables'));
+  const TRANSFER_SUBTABS = ['dump', 'analyze', 'ingest'];
+  // DATA tab (#431 step 3, doc:ext-ui-review mapping): 'tables' = the rowid-paged table browser, 'snapshot' = the
+  // snapshot run and its history, 'transfer' = manual Dump / Analyze / Ingest in one sub-tab. In the URL as dsub. Old
+  // links still land right: stab=snapshot opens the snapshot run, stab=dump/analyze/ingest opens transfer.
+  const DATA_SUBS = [{ id: 'tables', label: 'Tables' }, { id: 'snapshot', label: 'Snapshot run' }, { id: 'transfer', label: 'Transfer' }];
+  const oldStab = hashParams().get('stab');
+  let dataSub = $state(oldStab === 'snapshot' ? 'snapshot'
+    : readViewKey('dsub', ['tables', 'snapshot', 'transfer'], TRANSFER_SUBTABS.includes(oldStab) ? 'transfer' : 'tables'));
   function pickDataSub(id) { dataSub = id; writeViewKey('dsub', id === 'tables' ? null : id); }
 
   // ENGINE UPDATE BADGE. MV3 forbids an extension updating itself, so a stale install stays stale
@@ -449,7 +453,8 @@
         </div>
       {:else if active.tab === 'data'}
         <div class="data-subs">{#each DATA_SUBS as d (d.id)}<button class:on={dataSub === d.id} onclick={() => pickDataSub(d.id)}>{d.label}</button>{/each}</div>
-        {#if dataSub === 'tables'}<TableBrowser scope="engine" />{:else}<SnapshotsView scope="engine" only={DATA_SUBTABS} />{/if}
+        {#if dataSub === 'tables'}<TableBrowser scope="engine" />
+        {:else}{#key dataSub}<SnapshotsView scope="engine" only={dataSub === 'snapshot' ? ['snapshot'] : TRANSFER_SUBTABS} />{/key}{/if}
       {:else if active.tab === 'p2p'}<SnapshotsView scope="engine" only={['network']} />
       {:else if active.tab === 'config'}<ConfigTab />
       {:else if active.tab === 'logs'}<LogsView />{/if}
@@ -475,7 +480,8 @@
         {#key active.scope}
           <div class="data-subs">{#each DATA_SUBS as d (d.id)}<button class:on={dataSub === d.id} onclick={() => pickDataSub(d.id)}>{d.label}</button>{/each}</div>
           <ParsersPanel slug={active.scope} />
-          {#if dataSub === 'tables'}<TableBrowser scope={prefixOf[active.scope]} />{:else}<SnapshotsView scope={prefixOf[active.scope]} only={DATA_SUBTABS} />{/if}
+          {#if dataSub === 'tables'}<TableBrowser scope={prefixOf[active.scope]} />
+          {:else}{#key dataSub}<SnapshotsView scope={prefixOf[active.scope]} only={dataSub === 'snapshot' ? ['snapshot'] : TRANSFER_SUBTABS} />{/key}{/if}
         {/key}
       {:else if active.tab === 'p2p'}
         {#key active.scope}<SnapshotsView scope={prefixOf[active.scope]} only={['network']} />{/key}

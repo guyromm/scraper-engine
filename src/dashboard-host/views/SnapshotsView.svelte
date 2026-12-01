@@ -1056,7 +1056,7 @@
 
 <div class="wrap">
   <div class="page-head">
-    <h2>{only ? (shown.length === 1 && shown[0] === 'network' ? 'P2P' : 'Data') : 'Snapshot Transfer'}</h2>
+    <h2>{only ? (shown.length === 1 ? ({ network: 'P2P', snapshot: 'Snapshot run' }[shown[0]] || 'Data') : shown.includes('snapshot') ? 'Data' : 'Transfer') : 'Snapshot Transfer'}</h2>
     {#if shown.length > 1}
     <div class="sub-tabs">
       {#if shown.includes('snapshot')}<button class:on={subTab === 'snapshot'} onclick={() => subTab = 'snapshot'}>Snapshot</button>{/if}
