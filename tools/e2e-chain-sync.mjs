@@ -63,6 +63,43 @@ const SCOPE = (() => {
   return { app, tables: (tl || '').split(',').filter(Boolean) };
 })();
 const PORT2 = 9333, PORT3 = 9444, PORT4 = 9555;
+// --artifacts DIR (board #37, 12-02): before the consumers are torn down, save for each of #2 and #3 a SCREENSHOT of its
+// Facebook dashboard (what a consumer user sees, not a DB count) and the key columns of every scoped table, so the rows a
+// consumer is missing can be diffed against #1 afterwards.
+const ARTIFACTS = argOf('--artifacts', '');
+function cdpCall(wsUrl, method, params = {}, timeoutMs = 30000) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(wsUrl);
+    const timer = setTimeout(() => { try { ws.close(); } catch {} reject(new Error(method + ' timeout')); }, timeoutMs);
+    ws.onopen = () => ws.send(JSON.stringify({ id: 1, method, params }));
+    ws.onmessage = (ev) => { const m = JSON.parse(ev.data); if (m.id !== 1) return; clearTimeout(timer); try { ws.close(); } catch {}
+      m.error ? reject(new Error(m.error.message)) : resolve(m.result); };
+    ws.onerror = () => { clearTimeout(timer); reject(new Error('ws error')); };
+  });
+}
+async function saveArtifacts(port, tag) {
+  mkdirSync(ARTIFACTS, { recursive: true });
+  try {
+    const list = await fetch(`http://127.0.0.1:${port}/json`).then((r) => r.json());
+    const extId = (list.find((t) => (t.url || '').startsWith('chrome-extension://')) || {}).url?.split('/')[2];
+    const url = `chrome-extension://${extId}/src/dashboard-host/host.html#/?app=${SCOPE ? SCOPE.app : 'facebook'}`;
+    const t = await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(url)}`, { method: 'PUT' }).then((r) => r.json());
+    await cdpCall(t.webSocketDebuggerUrl, 'Emulation.setDeviceMetricsOverride', { width: 1500, height: 1600, deviceScaleFactor: 1, mobile: false });
+    for (const wait of [45000, 30000]) {   // the FB dashboard runs 20-30 s of reads on first open
+      await sleep(wait);
+      const shot = await cdpCall(t.webSocketDebuggerUrl, 'Page.captureScreenshot', { format: 'png' }, 30000);
+      writeFileSync(join(ARTIFACTS, `dash-${tag}-${wait / 1000}s.png`), Buffer.from(shot.data, 'base64'));
+    }
+    log(`[${tag}] dashboard screenshots saved in ${ARTIFACTS}`);
+  } catch (e) { log(`[${tag}] dashboard screenshot FAILED: ${e.message}`); }
+  for (const tbl of (SCOPE?.tables || [])) {
+    try {
+      const rows = await dbQuery(port, `SELECT post_id || char(9) || seen_at AS k FROM "${tbl}"`, 120000);
+      writeFileSync(join(ARTIFACTS, `keys-${tag}-${tbl}.tsv`), rows.map((r) => r.k).join('\n') + '\n');
+      log(`[${tag}] ${rows.length} keys of ${tbl} saved`);
+    } catch (e) { log(`[${tag}] key dump of ${tbl} FAILED: ${e.message}`); }
+  }
+}
 
 const log = (...a) => console.log('[chain]', ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -307,6 +344,7 @@ async function main() {
     check('#3 engine HEAD == #1 (transitive, now)', h3 === h1, `${String(h3).slice(0, 8)} vs ${String(h1).slice(0, 8)}`); }
 
   if (SKIP_UPDATE) {
+    if (ARTIFACTS) { await saveArtifacts(PORT2, '2'); await saveArtifacts(PORT3, '3'); }
     finish(results);
     return;
   }
