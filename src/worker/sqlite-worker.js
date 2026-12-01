@@ -1196,7 +1196,8 @@ self.onmessage = async (e) => {
         // _meta SETTINGS EDITOR (#431 step 6; see meta-keys.js). The worker decides what the page may see: secret values
         // never leave it, long values go as a preview. Writes only to DECLARED, non-state keys (clear only to clearable
         // ones), type-checked, and each one goes in app_log with who made it (the page passes who: 'ui'; an agent
-        // using tools/ext-msg.mjs should pass who: 'agent:<name>').
+        // using tools/ext-msg.mjs should pass who: 'agent:<name>'). Fields are flat on the message:
+        // { type: 'config:meta-set', key, value, who }.
         const rts = await enabledScraperRuntimes(db);
         const apps = rts.map((rt) => ({ slug: rt.slug, prefix: rt.manifest?.tablePrefix || '',
                                          decls: Array.isArray(rt.manifest?.raw?.config?.keys) ? rt.manifest.raw.config.keys : [] }));

@@ -14,7 +14,7 @@
   async function load() {
     loading = true; err = '';
     try {
-      const res = await chrome.runtime.sendMessage({ type: 'config:meta-list', payload: { scope } });
+      const res = await chrome.runtime.sendMessage({ type: 'config:meta-list', scope });
       if (!res || res.error) throw new Error(res?.error || 'no answer');
       rows = res.rows || [];
     } catch (e) { err = e.message; } finally { loading = false; }
@@ -30,7 +30,7 @@
   function startEdit(r) { editing = r.key; draft = r.declared?.secret ? '' : String(r.value ?? ''); msg = ''; }
   async function save(r) {
     try {
-      const res = await chrome.runtime.sendMessage({ type: 'config:meta-set', payload: { key: r.key, value: draft, who: 'ui' } });
+      const res = await chrome.runtime.sendMessage({ type: 'config:meta-set', key: r.key, value: draft, who: 'ui' });
       if (!res || res.error) throw new Error(res?.error || 'no answer');
       msg = `${r.key} saved`; editing = null; await load();
     } catch (e) { msg = e.message; }
@@ -38,7 +38,7 @@
   async function clearKey(r) {
     if (!confirm(`Clear ${r.key}? Do it only after looking at what stopped the collector.`)) return;
     try {
-      const res = await chrome.runtime.sendMessage({ type: 'config:meta-clear', payload: { key: r.key, who: 'ui' } });
+      const res = await chrome.runtime.sendMessage({ type: 'config:meta-clear', key: r.key, who: 'ui' });
       if (!res || res.error) throw new Error(res?.error || 'no answer');
       msg = `${r.key} cleared`; await load();
     } catch (e) { msg = e.message; }
