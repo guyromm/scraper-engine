@@ -1222,7 +1222,7 @@ self.onmessage = async (e) => {
         // Ingest a peer's bundle into the DB git store. Registers the scraper DISABLED
         // (consent/enable is #31, not an automatic effect of receiving).
         result = await importBundle(db, payload.bundle, { sourceKind: 'peer', sourceRef: payload.peerId || null });
-        log('scraper', `imported bundle ${result.slug}@${String(result.head).slice(0,8)}: ${result.objImported}/${result.totalObjects} new objects${result.newlyRegistered ? ' (newly registered, disabled)' : ''}`);
+        log('scraper', `imported bundle ${result.slug}@${String(result.head).slice(0,8)}: ${result.objImported}/${result.totalObjects} new objects${result.newlyRegistered ? ' (newly registered, disabled)' : ''}${result.refsKept?.length ? `; refused (not forward): ${result.refsKept.join(', ')}` : ''}${result.refCheckError ? `; PER-REF CHECK FAILED, refs as imported: ${result.refCheckError}` : ''}`);
         break;
       }
 
