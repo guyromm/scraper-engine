@@ -38,9 +38,13 @@
   // snapshot run and its history, 'transfer' = manual Dump / Analyze / Ingest in one sub-tab. In the URL as dsub. Old
   // links still land right: stab=snapshot opens the snapshot run, stab=dump/analyze/ingest opens transfer.
   const DATA_SUBS = [{ id: 'tables', label: 'Tables' }, { id: 'snapshot', label: 'Snapshot run' }, { id: 'transfer', label: 'Transfer' }];
-  const oldStab = hashParams().get('stab');
-  let dataSub = $state(oldStab === 'snapshot' ? 'snapshot'
-    : readViewKey('dsub', ['tables', 'snapshot', 'transfer'], TRANSFER_SUBTABS.includes(oldStab) ? 'transfer' : 'tables'));
+  // Read on load AND on every hashchange, so a link or an edited hash that changes only dsub/stab switches the sub-tab.
+  function dataSubFromHash() {
+    const oldStab = hashParams().get('stab');
+    return oldStab === 'snapshot' ? 'snapshot'
+      : readViewKey('dsub', ['tables', 'snapshot', 'transfer'], TRANSFER_SUBTABS.includes(oldStab) ? 'transfer' : 'tables');
+  }
+  let dataSub = $state(dataSubFromHash());
   function pickDataSub(id) { dataSub = id; writeViewKey('dsub', id === 'tables' ? null : id); }
 
   // ENGINE UPDATE BADGE. MV3 forbids an extension updating itself, so a stale install stays stale
@@ -324,7 +328,7 @@
   onMount(async () => {
     window.addEventListener('message', onMessage);
     chrome.runtime.onMessage.addListener(onRuntimeMsg);
-    window.addEventListener('hashchange', () => { active = getHash() || defaultActive(); });
+    window.addEventListener('hashchange', () => { active = getHash() || defaultActive(); dataSub = dataSubFromHash(); });
     window.addEventListener('popstate', onPopState);   // browser Back/Forward through our pushState entries
     await loadApps();
     loadPrefixes();
