@@ -619,14 +619,14 @@ const RANGE_WAIT_MIN_MS = 30 * 60 * 1000, RANGE_WAIT_LOG_MS = 10 * 60 * 1000;
 let _rangeWaitLoggedAt = 0;
 function noteRangeWaits(entries, now) {
   const live = new Set();
-  for (const { peerId, seed: s, reason } of entries) {
+  for (const { peerId, seed: s, reason, detail = null } of entries) {
     // Only peers we auto-pull from: an untrusted peer's ranges wait by design (manual pull only).
     if (!isPeerWideWhitelisted(peerId) && !zipDataInFrom(peerId, tableToApp.get(s.table))) continue;
     const key = s.infohash || `${peerId}:${s.id}`;
     live.add(key);
     const w = rangeWait.get(key);
-    if (w) w.reason = reason;
-    else rangeWait.set(key, { peerId, table: s.table, flavor: s.flavor, lo: s.lo, hi: s.hi, since: now, reason });
+    if (w) { w.reason = reason; w.detail = detail; }
+    else rangeWait.set(key, { peerId, table: s.table, flavor: s.flavor, lo: s.lo, hi: s.hi, since: now, reason, detail });
   }
   for (const k of rangeWait.keys()) if (!live.has(k)) rangeWait.delete(k);   // done, analysed, dispatched or gone
   if (now - _rangeWaitLoggedAt < RANGE_WAIT_LOG_MS) return;
@@ -638,7 +638,7 @@ function noteRangeWaits(entries, now) {
   }
   for (const [table, ws] of byTable) {
     ws.sort((a, b) => a.since - b.since);
-    const parts = ws.slice(0, 6).map((w) => `${w.flavor} [${w.lo}..${w.hi}] from ${peerLabel(w.peerId)}: ${w.reason}, ${Math.round((now - w.since) / 60000)} min`);
+    const parts = ws.slice(0, 6).map((w) => `${w.flavor} [${w.lo}..${w.hi}] from ${peerLabel(w.peerId)}: ${w.reason}${w.detail ? ` (${w.detail})` : ''}, ${Math.round((now - w.since) / 60000)} min`);
     persistP2p('info', `range wait ${shortTable(table)}: ${ws.length} range(s) waiting >= ${RANGE_WAIT_MIN_MS / 60000} min; ${parts.join('; ')}${ws.length > 6 ? '; ...' : ''}`);
   }
 }
@@ -2270,7 +2270,32 @@ async function pruneDownloadPieceStores() {
 // the file's peer as provenance; rows dedupe on insert), one at a time; a stale .ids file is just deleted (an ids
 // analysis is cheap to redo and only meaningful against the peer's current seed).
 const STAGED_RE = /^([A-Za-z0-9]{20})_(\d+)__([A-Za-z0-9_]+)\.(data|ids)\.jsonl\.zst$/;
+// RANGE CONTEXT FOR A LEFTOVER (2026-12-01, board #5936). A leftover .data file used to be ingested as a legacy
+// whole-table file: rangeDl is memory-only, so after a restart the ingest knew no range, set no rangeStaged and wrote no
+// p2p_range_done verdict. The selector then pulled the same range again, and the next restart left that copy behind as
+// another leftover (a dev peer 11-30: data #5835, 1.94M rows, ingested twice, 74 min each, all 'same'). Now the leftover is
+// matched to the seed its peer still advertises, and its rinfo is rebuilt so the ingest records the verdict.
+// Peer ids change on every restart (theirs and ours), so the match is by (seedId, table, flavor) across all peers, the
+// file's own peer id first; two seeders whose seed ids collide make it ambiguous, and then no range is assumed.
+const STAGED_RECOVER_WAIT_MS = 30 * 60_000;   // how long a leftover waits for a catalog that says which seed it is
+let _stagedRecoverStart = 0, _stagedRecovering = false;
+function advertisedSeedFor(f) {
+  const hits = [];
+  for (const [, peerMap] of dataPeers) for (const [peerId, entry] of peerMap) {
+    for (const s of [...(entry.rangeSeeds || []), ...(entry.seeds || [])]) {
+      if (s && String(s.id) === String(f.seedId) && s.table === f.table && s.flavor === f.flavor) hits.push({ peerId, s });
+    }
+  }
+  const own = hits.find((h) => h.peerId === f.peerId);
+  if (own) return own.s;
+  const contents = new Set(hits.map((h) => h.s.infohash || `legacy:${h.peerId}`));
+  return hits.length && contents.size === 1 ? hits[0].s : null;
+}
 async function recoverStagedDownloads() {
+  if (_stagedRecovering) return;
+  _stagedRecovering = true;
+  if (!_stagedRecoverStart) _stagedRecoverStart = Date.now();
+  let again = false;
   try {
     const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('snap-transfer', { create: true });
     const found = [];
@@ -2281,21 +2306,60 @@ async function recoverStagedDownloads() {
         continue;
       }
       const m = h.kind === 'file' && name.match(STAGED_RE);
-      if (m) found.push({ name, peerId: m[1], seedId: m[2], flavor: m[4] });
+      if (!m) continue;
+      let mtime = 0;
+      try { mtime = (await h.getFile()).lastModified || 0; } catch {}
+      found.push({ name, peerId: m[1], seedId: m[2], table: m[3], flavor: m[4], mtime });
     }
-    for (const f of found) {
-      if ([...activeDownloads.keys()].some((k) => k.endsWith(':' + f.seedId))) continue;   // being written now
-      if (stagedInUse.has(f.name)) continue;   // its analyze/ingest is running now (not a leftover)
-      if (f.flavor === 'ids') { try { await dir.removeEntry(f.name); } catch {} logMsg(`staged ${f.name}: stale ids file removed`); continue; }
-      // SIZE GUARD (2026-10-20 00:22Z): ingesting the 8.3 GB staged results file stopped ALL capture within 40 s
-      // (offscreen relay starved; 0 rows ingested after 3 min). Until that ingest path is shown not to block
-      // capture, a staged file over 1 GB is reported and LEFT for the normal download->ingest path, not run here.
-
-      logMsg(`staged ${f.name}: left over from before a restart — ingesting it now`);
-      persistP2p('info', `staged ${f.name}: left over from before a restart — ingesting it now`);
-      await runAnalyze(`${f.peerId}:${f.seedId}`, f.name);
+    const busy = (f) => [...activeDownloads.keys()].some((k) => k.endsWith(':' + f.seedId)) || stagedInUse.has(f.name);
+    const drop = async (f, why) => {
+      try { await dir.removeEntry(f.name); } catch {}
+      logMsg(`staged ${f.name}: ${why}`);
+      persistP2p('info', `staged ${f.name}: ${why}`);
+    };
+    // Stale ids files: an ids analysis is cheap to redo and only meaningful against the peer's current seed.
+    for (const f of found) if (f.flavor === 'ids' && !busy(f)) { try { await dir.removeEntry(f.name); } catch {} logMsg(`staged ${f.name}: stale ids file removed`); }
+    // ONE COPY PER SEED: a restart that cut a download off leaves a file under that session's peer id; the next session
+    // pulled the seed again under a new peer id. Keep the newest copy of each (table, seedId), drop the rest.
+    const bySeed = new Map();
+    for (const f of found) if (f.flavor === 'data') {
+      const k = `${f.table}|${f.seedId}`;
+      if (!bySeed.has(k)) bySeed.set(k, []);
+      bySeed.get(k).push(f);
+    }
+    const keep = [];
+    for (const fs of bySeed.values()) {
+      fs.sort((a, b) => b.mtime - a.mtime);
+      keep.push(fs[0]);
+      for (const f of fs.slice(1)) if (!busy(f)) await drop(f, `duplicate staged copy of seed ${f.seedId} removed (kept ${fs[0].name})`);
+    }
+    const seenIH = new Set();
+    for (const f of keep) {
+      if (busy(f)) continue;
+      const seed = advertisedSeedFor(f);
+      if (!seed && Date.now() - _stagedRecoverStart < STAGED_RECOVER_WAIT_MS) { again = true; continue; }   // catalogs not in yet
+      const dlKey = `${f.peerId}:${f.seedId}`;
+      let ctx = 'no peer advertises its seed any more: ingested as a whole-table file, no range verdict';
+      if (seed && seed.lo != null && seed.hi != null) {
+        const ih = seed.infohash || null;
+        if (ih && rangeDone.has(ih)) { await drop(f, `range [${seed.lo}..${seed.hi}] already settled (${rangeDone.get(ih)?.verdict || 'done'}): leftover removed, not ingested`); continue; }
+        if (ih && (seenIH.has(ih) || rangeStaged.has(ih))) { await drop(f, `range [${seed.lo}..${seed.hi}] is already staged from another copy: leftover removed`); continue; }
+        if (ih) seenIH.add(ih);
+        rangeDl.set(dlKey, { infohash: ih, pairInfohash: seed.pairInfohash || null, table: seed.table, flavor: seed.flavor,
+          lo: seed.lo, hi: seed.hi, seedId: seed.id });
+        ctx = `range [${seed.lo}..${seed.hi}]: its verdict will be recorded`;
+      } else if (seed) ctx = 'a whole-table seed';
+      logMsg(`staged ${f.name}: left over from before a restart, ingesting it now (${ctx})`);
+      persistP2p('info', `staged ${f.name}: left over from before a restart, ingesting it now (${ctx})`);
+      // No size guard here: this is the same ingest the normal download->ingest path runs (it yields the DB lock
+      // between chunks); deferring a big file to "the normal path" only meant downloading it again.
+      await runAnalyze(dlKey, f.name);
     }
   } catch (e) { logMsg(`staged-download recovery failed: ${e.message}`); }
+  finally {
+    _stagedRecovering = false;
+    if (again) setTimeout(() => recoverStagedDownloads(), 120_000);
+  }
 }
 
 const SEED_CACHE_DIR = 'p2p-seed-cache';
@@ -3914,13 +3978,21 @@ function computeDownloadQueue() {
   // Selection is pure (src/shared/range-download.js): keyed by infohash, done ranges skipped, a data range gated on
   // its OWN ids pair's analysis, unlocked data before ids, smallest then newest range first. Cold ones are collected for 'seedwant' (CL-9).
   const pairAnalysis = new Map();
+  // WHY A STORED ANALYSIS IS NOT A PAIR (2026-12-01, board #5938): a dev peer's data ranges waited 160+ min as
+  // 'ids-pair-unanalysed' while ids analyses of the same spans were stored. Every analysis is also indexed by
+  // table|lo|hi, so a waiting data range can say which case holds: none stored, dropped as rule-2 stale, or stored
+  // under another infohash than the data range's pairInfohash.
+  const analysisBySpan = new Map();   // `${table}|${lo}|${hi}` -> { ih, why: 'stale-rule2' | 'ok', at }
   for (const [, r] of analyzeResults) {
     if (!r?.rangeInfohash || r.error) continue;
+    const tName = Object.keys(r.stats?.tables || {})[0];
+    const span = tName && Array.isArray(r.range) ? `${tName}|${r.range[0]}|${r.range[1]}` : null;
     // An analysis of a per-sighting table taken under an older ingest rule did not count the sightings we lack
     // (#20/4/2): forget it, so the ids range is analysed again under the current rule.
-    if (analysisStaleForRule2(r.stats, isRule2Table)) continue;
+    if (analysisStaleForRule2(r.stats, isRule2Table)) { if (span) analysisBySpan.set(span, { ih: r.rangeInfohash, why: 'stale-rule2', at: r.analyzedAt }); continue; }
     const t = Object.values(r.stats?.tables || {})[0];
     pairAnalysis.set(r.rangeInfohash, { diff: t ? tableDiff(t, { missing: rule2SpaceOk() }) : 0 });
+    if (span) analysisBySpan.set(span, { ih: r.rangeInfohash, why: 'ok', at: r.analyzedAt });
   }
   const inFlightTF = new Set([...activeDownloads.values()].map((e) => `${e.table}:${e.flavor}`));
   const rangePeers = [];
@@ -3948,6 +4020,23 @@ function computeDownloadQueue() {
   // them is 'queued': it starts unless both lanes are full, so one still waiting a pass later is held by the lanes.
   const isDownloading = (peerId, seed) => activeDownloads.has(`${peerId}:${seed.id}`) || autoDlLane.has(`${peerId}:${seed.id}`);
   const waits = (sel.skipped || []).filter((w) => !isDownloading(w.peerId, w.seed));   // a running pull is on the retry clock, not waiting
+  // Detail for a data range held on its ids pair (see analysisBySpan above): the range-wait report and its log line carry it.
+  const peerRanges = new Map(rangePeers.map((p) => [p.peerId, p.rangeSeeds]));
+  for (const w of waits) {
+    if (w.reason !== 'ids-pair-unanalysed') continue;
+    const s = w.seed;
+    const a = analysisBySpan.get(`${s.table}|${s.lo}|${s.hi}`);
+    const idsSeed = (peerRanges.get(w.peerId) || []).find((x) => x?.flavor === 'ids' && x.infohash && x.infohash === s.pairInfohash);
+    const idsState = !s.pairInfohash ? 'the data range names no ids pair'
+      : !idsSeed ? 'its ids pair is not advertised by this peer'
+      : rangeDone.has(s.pairInfohash) ? `its ids pair is marked done (${rangeDone.get(s.pairInfohash)?.verdict}) but this data range is not`
+      : rangeStaged.has(s.pairInfohash) ? 'its ids pair is being analysed now'
+      : 'its ids pair is not analysed yet';
+    w.detail = !a ? `no stored analysis of [${s.lo}..${s.hi}]; ${idsState}`
+      : a.why === 'stale-rule2' ? `a stored analysis (${a.at || '?'}) was dropped as stale for rule 2 (it did not count missing sightings); ${idsState}`
+      : a.ih !== s.pairInfohash ? `a stored analysis (${a.at || '?'}) is keyed to ids infohash ${String(a.ih).slice(0, 8)}, but this data range's pair is ${String(s.pairInfohash).slice(0, 8)}; ${idsState}`
+      : `a stored analysis matches its pair; ${idsState}`;
+  }
   const rangeCands = sel.candidates.filter((c) => {
     const ih = String(c.seed.infohash || magnetInfoHash(c.seed.magnet) || '').toLowerCase();
     const why = isDownloading(c.peerId, c.seed) ? 'downloading'
@@ -5859,7 +5948,7 @@ async function handleMessage(msg) {
     // now, with why and since when. In memory, from the last queue pass; no DB query.
     case 'p2p:range-waits': {
       const waits = [...rangeWait.values()].map((w) => ({ peer: peerLabel(w.peerId) || String(w.peerId).slice(0, 8),
-        table: w.table, flavor: w.flavor, lo: w.lo, hi: w.hi, since: w.since, reason: w.reason }));
+        table: w.table, flavor: w.flavor, lo: w.lo, hi: w.hi, since: w.since, reason: w.reason, detail: w.detail || null }));
       waits.sort((a, b) => a.since - b.since);
       return { now: Date.now(), minMs: RANGE_WAIT_MIN_MS, waits };
     }

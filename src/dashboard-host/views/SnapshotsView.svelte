@@ -1522,7 +1522,7 @@
                   <tr class:long={rangeWaits.now - w.since >= rangeWaits.minMs}>
                     <td>{w.peer}</td><td>{shortName(w.table)}</td><td>{w.flavor}</td>
                     <td class="num">{Number(w.lo).toLocaleString()}</td><td class="num">{Number(w.hi).toLocaleString()}</td>
-                    <td title={WAIT_REASON[w.reason] || ''}>{w.reason}</td>
+                    <td title={(WAIT_REASON[w.reason] || '') + (w.detail ? ' — ' + w.detail : '')}>{w.reason}{#if w.detail}<div style="font-size:11px;opacity:.7">{w.detail}</div>{/if}</td>
                     <td class="num">{Math.round((rangeWaits.now - w.since) / 60000)} min</td>
                   </tr>
                 {/each}
