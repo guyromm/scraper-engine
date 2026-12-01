@@ -362,7 +362,10 @@ _wait_for_backup_dump() {
     case "$1" in chrome|chrome-re) ;; *) return 0 ;; esac
     [ "${CHROME_IGNORE_BACKUP:-0}" = 1 ] && return 0
     local waited=0
-    while pgrep -f '^node [^ ]*tools/backup-snapshots\.mjs' >/dev/null; do
+    # The WHOLE nightly run, not just its snapshot dump: daily-backup.sh goes on to backup-config.mjs and the
+    # manifest row counts, which also need Chrome. Waiting on the dumper alone let a queued build stop Chrome in
+    # the seconds between the dump and the config step (2026-12-01: snapshots OK, config FAILED).
+    while pgrep -f '^node [^ ]*tools/(backup-snapshots|backup-config)\.mjs|tools/daily-backup\.sh' >/dev/null; do
         [ $((waited % 60)) -eq 0 ] && echo "tmux.sh: snapshot backup is dumping — holding '$1' stop/start until it finishes (${waited}s)" >&2
         sleep 10; waited=$((waited + 10))
         if [ "$waited" -ge "${CHROME_BACKUP_WAIT_MAX_S:-2700}" ]; then   # a wedged dump must not hold recovery forever

@@ -42,7 +42,7 @@ echo "RUNNING $(date +%s)" > "$BACKUP_DIR/.r-backup-running"
 say "pausing collection for a fast OPFS copy (seconds, not the whole dump)"
 PAUSE_START=$(date +%s)
 if command -v tmux >/dev/null 2>&1; then
-  ( cd "$DIR" && export DISPLAY="${DISPLAY:-:0}" && source ./tmux.sh >/dev/null 2>&1 && stop chrome >/dev/null 2>&1 ) || true
+  ( cd "$DIR" && export DISPLAY="${DISPLAY:-:0}" && source ./tmux.sh >/dev/null 2>&1 && CHROME_IGNORE_BACKUP=1 stop chrome >/dev/null 2>&1 ) || true
 fi
 # ensure the CfT chrome is fully down so SAH handles are released (never touch other browsers)
 for pid in $(pgrep -f 'chrome-linux64/chrome' 2>/dev/null); do
@@ -56,7 +56,7 @@ COPY_OK=$?
 
 # START CHROME IMMEDIATELY — collection resumes now; the dump below runs against the COPY.
 if command -v tmux >/dev/null 2>&1; then
-  ( cd "$DIR" && export DISPLAY="${DISPLAY:-:0}" && source ./tmux.sh >/dev/null 2>&1 && start chrome >/dev/null 2>&1 ) || true
+  ( cd "$DIR" && export DISPLAY="${DISPLAY:-:0}" && source ./tmux.sh >/dev/null 2>&1 && CHROME_IGNORE_BACKUP=1 start chrome >/dev/null 2>&1 ) || true
 fi
 rm -f "$BACKUP_DIR/.r-backup-running"
 PAUSE_SECS=$(( $(date +%s) - PAUSE_START ))
