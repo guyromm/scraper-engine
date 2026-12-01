@@ -61,6 +61,7 @@ say() { echo "[offsite-backup $(date -u +%H:%M:%S)] $*"; }
 # a slow uplink; a heartbeat touched only between steps made the meta-monitor report this worker dead).
 hb_run() { "$@" & local pid=$!; while kill -0 "$pid" 2>/dev/null; do touch "$HB"; sleep 30; done; wait "$pid"; }
 escalate() { bash "$DIR/tools/notify-agent.sh" "OFFSITE BACKUP: $*" >/dev/null 2>&1 || true; say "ESCALATED: $*"; }
+source "$DIR/tools/lib-rclone-auth.sh"   # auth_gate: one login per cycle, a growing pause on a refusal
 
 if [ -z "$REMOTE" ]; then
   while true; do touch "$HB"; escalate "no offsite remote configured (OFFSITE_REMOTE / .dev-instance.json offsiteRemote) — nothing but r leaves this host"; hb_run sleep "$INTERVAL"; done
@@ -80,7 +81,9 @@ md5_check() {   # $1 local dir/file-root, $2 remote path; prints "ok" or a reaso
 }
 
 while true; do
-  touch "$HB"; fail=""
+  touch "$HB"
+  if ! auth_gate "$REMOTE" offsite-backup; then sleep "$INTERVAL"; continue; fi
+  fail=""
   # 2. git bundles, one per repo whose refs changed
   tmp=$(mktemp -d)
   for repo in "$DIR" "$DIR"/apps/*/ "$DIR/.overlay.git"; do

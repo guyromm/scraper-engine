@@ -38,6 +38,7 @@ HB="$DIR/.monitor-heartbeats/rbackup-offload"
 say() { echo "[rbackup-offload $(date +%H:%M:%S)] $*"; }
 OFFLOADED_MARK="$DIR/.monitor-heartbeats/.rbackup-newest-offloaded"   # read by tools/ext-health.sh
 escalate() { bash "$DIR/tools/notify-agent.sh" "R-BACKUP OFFLOAD: $*" >/dev/null 2>&1 || true; say "ESCALATED: $*"; }
+source "$DIR/tools/lib-rclone-auth.sh"   # auth_gate: one login per cycle, a growing pause on a refusal
 mkdir -p "$STAGING" "$(dirname "$HB")"
 if [ -z "$REMOTE" ]; then
   # Not configured: say so once, loudly, and keep heartbeating so the meta-monitor sees a live worker, not a dead one.
@@ -60,7 +61,8 @@ while true; do
   if [ "$staged" -eq 0 ]; then say "ok: nothing older than ${KEEP_LOCAL_H}h to offload"; sleep "$INTERVAL"; continue; fi
   say "staged $staged segment(s) ($n new) — uploading to $REMOTE"
 
-  # 3: upload
+  # 3: upload, only after one clean login (auth_gate: a refused login pauses this worker instead of retrying)
+  if ! auth_gate "$REMOTE" rbackup-offload; then touch "$HB"; sleep "$INTERVAL"; continue; fi
   if ! out=$(rclone copy "$STAGING" "$REMOTE" --transfers 4 --checkers 8 --retries 3 2>&1); then
     escalate "upload FAILED ($staged staged, nothing removed locally): $(echo "$out" | tail -1 | cut -c1-200)"
   fi
