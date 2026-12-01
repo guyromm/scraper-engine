@@ -126,7 +126,9 @@ export const INGEST_RULE_VER = 2;
 // table's full sighting history could add tens of GB per side on disks where a full disk wipes the OPFS DB. Rule 2
 // applies only to the tables in _meta.p2p_ingest_rule2_tables (JSON array); a table is added once its measured volume
 // is known and the maintainer agrees. Default: the table #20/4/2 needs.
-export const RULE2_TABLES_DEFAULT = Object.freeze(['fb_profile_timeline_posts_snapshot']);
+// fb_group_posts_snapshot added 12-02 (#37, board #6319): a consumer zip dropped 16 of 42,491 older group-post sightings
+// on sync (each an older sighting of a post it held); guy's standing call is to store everything.
+export const RULE2_TABLES_DEFAULT = Object.freeze(['fb_profile_timeline_posts_snapshot', 'fb_group_posts_snapshot']);
 export function parseRule2Tables(v) {
   if (v == null || String(v).trim() === '') return [...RULE2_TABLES_DEFAULT];
   try { const a = JSON.parse(v); if (Array.isArray(a)) return a.map(String); } catch {}

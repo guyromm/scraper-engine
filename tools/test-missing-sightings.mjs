@@ -57,7 +57,7 @@ ok(conflictKeepsRowPerSighting('(token, ts)', 'ts') && !conflictKeepsRowPerSight
 ok(tableDiff({ newTokenCount: 1, newerIngestableCount: 1, revisedCount: 0, missingSightingsCount: 2 }) === 4, 'tableDiff counts the missing sightings');
 ok(tableDiff({ newTokenCount: 1, newerCount: 3 }) === 4, 'tableDiff of an analysis from before rule 2 is unchanged');
 ok(tableDiff({ newTokenCount: 1, newerIngestableCount: 1, missingSightingsCount: 2 }, { missing: false }) === 2, 'space guard down: missing sightings do not count');
-ok(JSON.stringify(RULE2_TABLES_DEFAULT) === '["fb_profile_timeline_posts_snapshot"]', 'default allow-list = the #20/4/2 table only');
+ok(JSON.stringify(RULE2_TABLES_DEFAULT) === '["fb_profile_timeline_posts_snapshot","fb_group_posts_snapshot"]', 'default allow-list = the #20/4/2 table + FB group posts (#37)');
 ok(JSON.stringify(parseRule2Tables(null)) === JSON.stringify(RULE2_TABLES_DEFAULT) && JSON.stringify(parseRule2Tables('not json')) === JSON.stringify(RULE2_TABLES_DEFAULT),
   'unset / unreadable allow-list falls back to the default, never to all tables');
 ok(parseRule2Tables('[]').length === 0 && parseRule2Tables('["a","b"]').length === 2, 'explicit allow-list honoured ([] = none)');
