@@ -244,6 +244,11 @@
     // (observed on Instagram). loadAppDashboard() resets this when switching apps.
     if (initPosted) return;
     initPosted = true;
+    // The panel's declared state, applied HERE as well as in the panel effect: a direct link to a data panel
+    // (dsub=app:listings, no view=) makes the panel known before the manifest is, so the effect found no definition
+    // and set nothing, and the app opened on its default view (dev-a, board 6092: 'Cars has no overview view').
+    // The bundle, and so the manifest, is always here by now.
+    if (framePanel) applyPanelState(framePanel);
     iframeEl.contentWindow.postMessage({
       __appdash: true, kind: 'init', code: bundle.code,
       manifest: { ...(bundle.manifest || {}), __id: chrome.runtime.id, version: chrome.runtime.getManifest().version },
