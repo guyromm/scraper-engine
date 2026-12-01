@@ -1,17 +1,19 @@
 <script>
   // CONFIG screen kind (#431, doc:ext-ui-review): one place for configuration. Step 1 holds the two existing views as
   // sub-tabs: Export/Import (ConfigView, JSON) and Remotes (SyncView, the PostgREST push remotes, formerly the "Export"
-  // top tab). The typed _meta editor comes in step 6. Sub-tab in the URL (`ctab`), so a refresh returns here.
+  // top tab). Step 6 adds Settings, the typed _meta editor (MetaEditor). Sub-tab in the URL (`ctab`).
   import ConfigView from './ConfigView.svelte';
   import SyncView from './SyncView.svelte';
+  import MetaEditor from './MetaEditor.svelte';
   import { readViewKey, writeViewKey } from '../lib/view-state.js';
 
   const TABS = [
+    { id: 'settings', label: 'Settings' },
     { id: 'io',      label: 'Export / Import' },
     { id: 'remotes', label: 'Remotes' },
   ];
-  let tab = $state(readViewKey('ctab', TABS.map((t) => t.id), 'io'));
-  function pick(id) { tab = id; writeViewKey('ctab', id === 'io' ? null : id); }
+  let tab = $state(readViewKey('ctab', TABS.map((t) => t.id), 'settings'));
+  function pick(id) { tab = id; writeViewKey('ctab', id === 'settings' ? null : id); }
 </script>
 
 <div class="ctab">
@@ -20,7 +22,7 @@
       <button class:on={tab === t.id} onclick={() => pick(t.id)}>{t.label}</button>
     {/each}
   </div>
-  {#if tab === 'remotes'}<SyncView />{:else}<ConfigView />{/if}
+  {#if tab === 'remotes'}<SyncView />{:else if tab === 'io'}<ConfigView />{:else}<MetaEditor scope="engine" />{/if}
 </div>
 
 <style>
