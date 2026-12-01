@@ -875,8 +875,12 @@ async function autoLaunchWorkerTabsOnce() {
       // Collection config is app-provided (manifest-derived): each enabled app declares
       // its effort table + base URL. The engine hardcodes no yad2_collection_effort /
       // yad2.co.il. Aggregate worker efforts across all enabled apps.
-      let cfg;
-      try { cfg = await swRoundTrip('scraper:collection-config', { type: 'scraper:collection-config' }, 10000); } catch { cfg = null; }
+      // A TIMEOUT IS NOT "NO APP" (2026-12-01). The config loads every enabled app's manifest and collector from the
+      // git store, so with P2P ingests holding the DB it took >10 s; the timeout was then read as an empty app list
+      // and the launch returned without retrying. The 2-min ensure alarm repeated the same, so an Instagram worker tab
+      // that lost its marker in a Chrome restart was never relaunched. Wait longer, and let a timeout throw into the
+      // retry loop below.
+      const cfg = await swRoundTrip('scraper:collection-config', { type: 'scraper:collection-config' }, 25000);
       let apps = cfg?.apps || [];
       // BREAK-GLASS app_block (see background/index.js): never OPEN a tab for a blocked app. The
       // registration-side filter alone is not enough — without this the engine still navigates to a
