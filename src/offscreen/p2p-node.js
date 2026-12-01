@@ -4021,7 +4021,8 @@ function computeDownloadQueue() {
   const isDownloading = (peerId, seed) => activeDownloads.has(`${peerId}:${seed.id}`) || autoDlLane.has(`${peerId}:${seed.id}`);
   const waits = (sel.skipped || []).filter((w) => !isDownloading(w.peerId, w.seed));   // a running pull is on the retry clock, not waiting
   // Detail for a data range held on its ids pair (see analysisBySpan above): the range-wait report and its log line carry it.
-  const peerRanges = new Map(rangePeers.map((p) => [p.peerId, p.rangeSeeds]));
+  const peerRanges = new Map();   // peerId -> every range it advertises (one dataPeers entry per app room, so merge them)
+  for (const p of rangePeers) peerRanges.set(p.peerId, [...(peerRanges.get(p.peerId) || []), ...p.rangeSeeds]);
   for (const w of waits) {
     if (w.reason !== 'ids-pair-unanalysed') continue;
     const s = w.seed;
