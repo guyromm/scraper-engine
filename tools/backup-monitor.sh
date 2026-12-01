@@ -112,8 +112,13 @@ while true; do
   # --- engine ---
   edirty=$(git status --porcelain --untracked-files=no -- src tools sql vite.config.js manifest.json tmux.sh 2>/dev/null | wc -l)
   [ "$edirty" -gt 0 ] && P+=("engine: $edirty UNCOMMITTED source file(s) — deployed but not in any repo (commit it — standing permission, CLAUDE.md)")
-  ehead=$(git rev-parse HEAD); oh=$(git rev-parse -q --verify origin/ext-sqlite 2>/dev/null || echo)
-  [ -n "$oh" ] && ! git merge-base --is-ancestor "$ehead" "$oh" 2>/dev/null && P+=("engine: HEAD ${ehead:0:8} not on origin/ext-sqlite (unpushed commits — push it: git push origin ext-sqlite, where this instance may push to origin)")
+  # Since the second cutover (#185/2, 2026-12-01) the engine's off-machine copy is the public repo: a 'github' remote's
+  # master. The old private origin cannot take the public line without a force-push, so it is checked only where no
+  # 'github' remote exists (an instance that has not switched).
+  ehead=$(git rev-parse HEAD)
+  if git remote get-url github >/dev/null 2>&1; then oref=github/master; else oref=origin/ext-sqlite; fi
+  oh=$(git rev-parse -q --verify "$oref" 2>/dev/null || echo)
+  [ -n "$oh" ] && ! git merge-base --is-ancestor "$ehead" "$oh" 2>/dev/null && P+=("engine: HEAD ${ehead:0:8} not on $oref (unpushed commits — push it: git push ${oref%%/*} ext-sqlite:${oref#*/}, where this instance may push there)")
   esh=$(q "SELECT sha FROM scraper_git_ref WHERE scraper_id='engine' AND ref='refs/heads/ext-sqlite'")
   [ -n "$esh" ] && [ "$esh" != "$ehead" ] && P+=("engine: DB engine store at ${esh:0:8} != HEAD ${ehead:0:8} — git push p2p://local/engine ext-sqlite")
   # EMPTY only on a POSITIVE zero (2026-10-08): `dbup` is sampled at the top of the cycle, so a query that
