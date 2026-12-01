@@ -299,7 +299,15 @@ function handle(line) {
       // them under refs/heads/peers/<peer>/<branch> — they then land in a working clone
       // as origin/peers/<peer>/<branch>, usable for merge/genealogy with stock git.
       const adv = ref.startsWith('refs/remotes/') ? `refs/heads/peers/${ref.slice('refs/remotes/'.length)}` : ref;
-      out(`${sha} ${adv}\n`);
+      // CUTOVER GRAFT (#185/2): when a p2p_code_graft row grafts a public commit onto this ref's current sha, moving the
+      // ref onto the public line is a fast-forward only through that DB row, which native git cannot see: git refused it
+      // client-side as non-fast-forward. For a push, advertise the value as unknown ('?') so git leaves the decision to
+      // local.push, which allows only a fast-forward or a graft fast-forward (no force needed).
+      let grafted = false;
+      if (line === 'list for-push' && /^[0-9a-f]{40}$/.test(String(sha))) {
+        try { grafted = (sqlRows(`SELECT 1 AS g FROM p2p_code_graft WHERE app='${qq(SLUG)}' AND extra_parent='${qq(sha)}'`) || []).length > 0; } catch {}
+      }
+      out(`${grafted ? '?' : sha} ${adv}\n`);
     }
     out('\n');
     return;
