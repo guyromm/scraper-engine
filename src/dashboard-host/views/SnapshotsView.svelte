@@ -782,6 +782,7 @@
   let rangeWaits = $state({ now: Date.now(), minMs: 30 * 60_000, waits: [] });
   // App scope (#431 step 2c): the download slots and queue show only the app's tables; the heading still gives the
   // all-apps totals, since the lanes are shared.
+  // Also filters the snapshot run's live table and history detail at app scope (#431 step 3 follow-up).
   const inScope = (table) => !scope || scope === 'engine' || String(table || '').startsWith(scope);
   const shownDownloads = $derived((p2pState.downloads || []).filter((d) => inScope(d.table)));
   const shownQueue = $derived((p2pState.dlQueue || []).filter((q) => inScope(q.table)));
@@ -1088,10 +1089,10 @@
           <table class="hist-tbl">
             <thead><tr><th>Table</th><th class="num">Rows inserted</th></tr></thead>
             <tbody>
-              {#each snapLive as r (r.table)}
+              {#each snapLive.filter((r) => inScope(r.table)) as r (r.table)}
                 <tr><td>{shortName(r.table)}</td><td class="num" class:newer={r.inserted > 0}>{r.inserted.toLocaleString()}</td></tr>
               {/each}
-              {#each snapLiveMat as r (r.target)}
+              {#each snapLiveMat.filter((r) => inScope(r.target)) as r (r.target)}
                 <tr><td><span class="mat-tag">mat</span> {shortName(r.target)}</td><td class="num" class:newer={r.refreshed > 0}>{r.refreshed.toLocaleString()}</td></tr>
               {/each}
             </tbody>
@@ -1138,13 +1139,13 @@
                 <tr class="detail-row"><td colspan="6">
                   {#if run.error}<div class="err">{run.error}</div>{/if}
                   <div class="detail-grid">
-                    {#each (run.tables || []).filter(t => t.inserted > 0) as t}
+                    {#each (run.tables || []).filter(t => t.inserted > 0 && inScope(t.table)) as t}
                       <span class="chip">{shortName(t.table)}: <strong>{t.inserted.toLocaleString()}</strong></span>
                     {/each}
-                    {#each (run.materialized || []).filter(m => m.refreshed > 0) as m}
+                    {#each (run.materialized || []).filter(m => m.refreshed > 0 && inScope(m.target)) as m}
                       <span class="chip mat"><span class="mat-tag">mat</span> {shortName(m.target)}: <strong>{m.refreshed.toLocaleString()}</strong></span>
                     {/each}
-                    {#if !(run.tables?.some(t => t.inserted > 0)) && !(run.materialized?.some(m => m.refreshed > 0)) && !run.error}
+                    {#if !(run.tables?.some(t => t.inserted > 0 && inScope(t.table))) && !(run.materialized?.some(m => m.refreshed > 0 && inScope(m.target))) && !run.error}
                       <span class="hint">no new rows this run</span>
                     {/if}
                   </div>
