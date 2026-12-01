@@ -872,7 +872,14 @@ async function refreshMaterialized(db, cfg, log) {
   const curRowid = isTable ? Number((await db.query(`SELECT MAX(rowid) AS m FROM "${source}"`)).rows?.[0]?.m) || 0 : 0;
   const rwRes = isTable ? await db.query(`SELECT value FROM _meta WHERE key = $1`, [rwKey]) : { rows: [] };
   const rw = Number(rwRes.rows[0]?.value);
-  const rowBound = isTable && Number.isFinite(rw) && rw > 0 && rw <= curRowid ? ` AND rowid > ${Math.floor(rw)}` : '';
+  // An index that LEADS with observedAt (yad2 recs got one 2026-11-01) seeks `${ts} > watermark` directly and reads
+  // only the rows seen since the watermark. The rowid range is worse there: P2P ingests append peer rows with OLD
+  // observedAt values, so after a 1.8M-row ingest the bounded, NOT INDEXED pass walked every one of those wide rows
+  // to discard them (33 s for the MAX, 32 s for the DISTINCT, every 30 min, 2026-12-01). Rowid bound only without one.
+  const tsLed = isTable && (await db.query(
+    `SELECT 1 AS t FROM pragma_index_list($1) il, pragma_index_info(il.name) ii
+      WHERE il.partial = 0 AND ii.seqno = 0 AND ii.name = $2 LIMIT 1`, [source, observedAt])).rows.length > 0;
+  const rowBound = isTable && !tsLed && Number.isFinite(rw) && rw > 0 && rw <= curRowid ? ` AND rowid > ${Math.floor(rw)}` : '';
   // NOT INDEXED with the bound: for the DISTINCT the planner prefers the covering (key, observedAt) index and walks
   // all of it (11.2 s measured 08:58Z) instead of the rowid range; the rowid seek is not an index, so it still applies.
   const from = rowBound ? `"${source}" NOT INDEXED` : `"${source}"`;

@@ -411,8 +411,14 @@ async function catalogRowCount(db, name) {
   const top = Number((await db.query(`SELECT MAX(rowid) AS m FROM "${name}"`)).rows[0]?.m) || 0;
   let rows;
   if (prev && Number.isFinite(prev.rows) && Number.isFinite(prev.maxRowid) && top >= prev.maxRowid) {
+    // A table that has never had a gap (count == max rowid: every big append-only table here) gets a big new range
+    // counted as the rowid difference. COUNT(*) over the range reads every leaf page of those rows, and the yad2
+    // real-estate rows are wide: 39 s for one rule-2 ingest's range (2026-12-01). Tables with gaps (ig_post_likers
+    // replaces rows) and small ranges keep the exact count.
+    const dense = prev.rows === prev.maxRowid && top - prev.maxRowid > 100000;
     rows = prev.rows + (top > prev.maxRowid
-      ? Number((await db.query(`SELECT COUNT(*) AS c FROM "${name}" WHERE rowid > $1`, [prev.maxRowid])).rows[0]?.c) || 0
+      ? (dense ? top - prev.maxRowid
+        : Number((await db.query(`SELECT COUNT(*) AS c FROM "${name}" WHERE rowid > $1`, [prev.maxRowid])).rows[0]?.c) || 0)
       : 0);
   } else {
     rows = Number((await db.query(`SELECT COUNT(*) AS c FROM "${name}"`)).rows[0]?.c) || 0;

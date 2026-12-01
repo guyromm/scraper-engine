@@ -83,7 +83,11 @@ SELECT (SELECT ROUND((julianday('now')-julianday(MAX(ts)))*1440,1) FROM r WHERE 
        (SELECT COALESCE((SELECT value FROM _meta WHERE key='bot_wall_state'),'')) AS bw,
        -- FB SESSION WALL. The FB collector sets _meta.fb_session_block while its tab sits on a /checkpoint/
        -- or login page (it then claims and stamps nothing) and deletes it on the first normal page.
-       (SELECT COALESCE((SELECT value FROM _meta WHERE key='fb_session_block'),'')) AS sw"
+       (SELECT COALESCE((SELECT value FROM _meta WHERE key='fb_session_block'),'')) AS sw,
+       -- APP WALLS (2026-12-01). An app collector that stops at a wall (captcha / checkpoint / restriction) records it
+       -- as _meta.<prefix>_wall (JSON with \"at\") and the human clears the key. The LinkedIn collector's captcha stop
+       -- sat 11 h unseen because nothing read li_wall.
+       (SELECT COALESCE(group_concat(key || '=' || value, ' ; '),'') FROM _meta WHERE key LIKE '%!_wall' ESCAPE '!') AS aw"
 
 while true; do
   touch "$HB_DIR/alarm"    # heartbeat FIRST, always — even if every probe below fails
@@ -132,6 +136,7 @@ while true; do
     TOD=$(echo "$OUT" | awk -F'|' '{gsub(/ /,"",$4);print $4}')
     BW=$(echo "$OUT" | awk -F'|' '{print $5}' | tr -d ' ')
     SW=$(echo "$OUT" | awk -F'|' '{print $6}' | tr -d ' ')
+    AW=$(echo "$OUT" | awk -F'|' '{print $7}' | sed 's/^ *//; s/ *$//')
     # A NON-NUMERIC READ IS A PROBE FAILURE, NOT ZERO YIELD (2026-10-13). When db.mjs returned something
     # other than the result row (an error/timeout line on line 3), the fields parsed EMPTY and the checks
     # below defaulted them with ${NEW:-0} — reporting "only 0 NEW reactors" while FB was producing
@@ -161,6 +166,14 @@ while true; do
          || [ $(( $(date +%s) - $(stat -c %Y "$SW_SEEN" 2>/dev/null || echo 0) )) -ge 3600 ]; }; then
       echo "$SW_AT" > "$SW_SEEN"
       shout "*** FB SESSION WALL *** the FB worker tab is on a checkpoint/login page — FB collection is STOPPED (no claims, no stamps; home retried every 30 min). A human must clear it in the collector's browser. state=${SW}"
+    fi
+    # Any app wall: shout on a new one (its "at" changes) and re-remind hourly while it stands, like the two above.
+    AW_AT=$(echo "${AW:-}" | grep -o '"at":"[^"]*"' | tr '\n' ' ')
+    AW_SEEN="$DIR/.app-wall-alerted"
+    if [ -n "${AW:-}" ] && { [ "$AW_AT" != "$(head -1 "$AW_SEEN" 2>/dev/null)" ] \
+         || [ $(( $(date +%s) - $(stat -c %Y "$AW_SEEN" 2>/dev/null || echo 0) )) -ge 3600 ]; }; then
+      echo "$AW_AT" > "$AW_SEEN"
+      shout "*** APP WALL *** an app collector stopped at a wall and needs a human (clear the _meta key after looking): $(echo "$AW" | cut -c1-300)"
     fi
     AGEI=${AGE%.*}
     if [ "${AGEI:-9999}" -gt "$CAP_MAX_MIN" ] 2>/dev/null; then
