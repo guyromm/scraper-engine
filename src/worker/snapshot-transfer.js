@@ -184,7 +184,13 @@ export async function refreshSnapshotTables(db) {
   for (const k of Object.keys(SNAPSHOT_TABLE_APP)) delete SNAPSHOT_TABLE_APP[k];
   for (const rt of runtimes) {
     const pfx = rt.manifest?.tablePrefix || '';
-    for (const s of (rt.manifest?.snapshotMap || [])) {
+    // A table written by a REGISTERED PARSER (manifest.parsers.items, docs/APP-AUTHORING.md 1b) is a snapshot
+    // table exactly like a snapshotMap one: same declared (conflict, observedAt) identity, same dump / backup /
+    // seed / ingest. Without this, moving a table from a view to a parser silently dropped it from the nightly
+    // backup and the Dump screen ("unknown snapshot table").
+    const parserTables = (rt.manifest?.raw?.parsers?.items || [])
+      .filter((p) => p?.table).map((p) => ({ table: p.table, conflict: p.conflict, observedAt: p.observedAt }));
+    for (const s of [...(rt.manifest?.snapshotMap || []), ...parserTables]) {
       if (!s?.table) continue;
       const name = pfx + s.table;
       const conflict = s.conflict || '(token, seen_at)';
