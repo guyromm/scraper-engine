@@ -651,6 +651,33 @@ export async function importBundle(db, bundle, { sourceKind = 'peer', sourceRef 
   const { objImported, totalObjects } = await importObjectsAndRefs(db, scraperId, bundle.objects, appRefs);
 
   let engineNotForward = false;
+  // PER-REF FORWARD-ONLY (2026-12-01). The check below compares the peer's head with our installed_sha only. Our own
+  // pushes move a branch (ext-sqlite) without moving installed_sha when the store's HEAD names another branch, and a
+  // peer's bundle also carries its HEAD symref. So a peer behind us (its head == our stale installed_sha) skipped the
+  // check and its refs overwrote ours: ext-sqlite went back from 19f7a01 to the peer's 283f537 and HEAD to its branch.
+  // Now: our HEAD symref is never taken from a peer, and every ref the bundle changed must be a fast-forward of ours
+  // (grafts count); any other change is put back.
+  if (slug === 'engine' && engPrevRefs) {
+    try {
+      const prev = new Map(engPrevRefs.map((r) => [r.ref, r.sha]));
+      const nowRefs = (await db.query(`SELECT ref, sha FROM scraper_git_ref WHERE scraper_id = $1`, [scraperId]))?.rows || [];
+      const changed = nowRefs.filter((r) => prev.has(r.ref) && prev.get(r.ref) !== r.sha);
+      let objs = null, grafts = null;
+      for (const r of changed) {
+        const old = prev.get(r.ref);
+        let forward = false;
+        if (r.ref !== 'HEAD' && !String(old).startsWith('ref:') && !String(r.sha).startsWith('ref:')) {
+          objs = objs || (await loadRepo(db, scraperId)).objects;
+          grafts = grafts || await loadGrafts(db, 'engine');
+          forward = (await ancestorSet(objs, r.sha, grafts)).has(old);
+        }
+        if (!forward) {
+          await db.query(`UPDATE scraper_git_ref SET sha = $3 WHERE scraper_id = $1 AND ref = $2`, [scraperId, r.ref, old]);
+          if (r.ref !== 'HEAD') engineNotForward = true;
+        }
+      }
+    } catch { /* ancestry unknown → the installed_sha check and the head-closure guard below still apply */ }
+  }
   if (slug === 'engine' && head && engPrevHead && engPrevHead !== head && engPrevRefs) {
     try {
       const { objects: allObjs } = await loadRepo(db, scraperId);
