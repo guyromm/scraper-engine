@@ -16,6 +16,7 @@
   import { readViewKey, writeViewKey } from './lib/view-state.js';
   import ConfigTab from './views/ConfigTab.svelte';
   import EngineOverview from './views/EngineOverview.svelte';
+  import EngineTargets from './views/EngineTargets.svelte';
   import AppLogs from './views/AppLogs.svelte';
   import MetaEditor from './views/MetaEditor.svelte';
   import LlmView from './views/LlmView.svelte';
@@ -533,12 +534,7 @@
       {#if active.tab === 'overview'}
         <EngineOverview onOpenApp={(slug) => pick({ kind: 'tab', scope: slug, tab: 'overview' })} />
       {:else if active.tab === 'targets'}
-        <!-- No engine-wide Targets screen yet (step 4's engine table). Each app's targets are on its own Targets tab. -->
-        <div class="pending-kind">
-          <h2>{active.tab === 'overview' ? 'Overview' : 'Targets'} (all apps)</h2>
-          <p>The engine-wide {active.tab === 'overview' ? 'overview' : 'targets and queues'} screen comes in a later step. For now, each app's {active.tab === 'overview' ? 'status' : 'targets and queues'} are on its own Overview:</p>
-          <ul>{#each apps as a (a.slug)}<li><button class="link" onclick={() => pick({ kind: 'tab', scope: a.slug, tab: 'overview' })}>{a.slug}</button></li>{/each}</ul>
-        </div>
+        <EngineTargets onOpenApp={(slug) => pick({ kind: 'tab', scope: slug, tab: 'targets' })} />
       {:else if active.tab === 'data'}
         <div class="data-subs">{#each DATA_SUBS as d (d.id)}<button class:on={dataSub === d.id} onclick={() => pickDataSub(d.id)}>{d.label}</button>{/each}</div>
         {#if dataSub === 'tables'}<TableBrowser scope="engine" />

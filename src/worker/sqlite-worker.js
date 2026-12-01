@@ -1241,6 +1241,37 @@ self.onmessage = async (e) => {
         break;
       }
 
+      case 'scraper:targets': {
+        // ENGINE TARGETS (#431 step 4; contract agreed with dev-a in board thread 6218). Each enabled app lists its
+        // targets and queues in manifest.targets = [{ label, sql, total_sql?, limit? }]. The app's SQL ORDERs its own
+        // rows (due / priority first): the engine appends the LIMIT, so an unordered query would show an arbitrary
+        // slice. Columns (all optional but target): target, url, enabled, due (0/1), next_at (in the past = overdue),
+        // last_visit, yield (new items on the last visit, the app's number), backoff_until, priority, note. total_sql
+        // returns one number for 'N of M'. Each query is timed; the engine renders and never recomputes (constraint 6).
+        const apps = [];
+        for (const rt of await enabledScraperRuntimes(db)) {
+          const lists = Array.isArray(rt.manifest?.raw?.targets) ? rt.manifest.raw.targets : [];
+          if (!lists.length) continue;
+          const out = { slug: rt.slug, lists: [] };
+          for (const t of lists) {
+            const limit = Math.min(1000, Math.max(1, Number(t?.limit) || 200));
+            const one = { label: String(t?.label || 'targets'), rows: [], total: null, limit, ms: null, error: null };
+            const t0 = Date.now();
+            try {
+              const sql = String(t?.sql || '').trim().replace(/;\s*$/, '');
+              if (!sql) throw new Error('no sql');
+              one.rows = (await db.query(`${sql} LIMIT ${limit}`)).rows || [];
+              if (t?.total_sql) { const r0 = (await db.query(String(t.total_sql))).rows[0]; one.total = r0 ? Number(Object.values(r0)[0]) : null; }
+            } catch (e) { one.error = String(e.message || e).slice(0, 200); }
+            one.ms = Date.now() - t0;
+            out.lists.push(one);
+          }
+          apps.push(out);
+        }
+        result = { now: new Date().toISOString(), apps };
+        break;
+      }
+
       case 'scraper:overview': {
         // ENGINE OVERVIEW (#431 step 5, contract agreed with dev-a in board thread 6097): one row per enabled app, from
         // cheap reads only (constraint 1: never a COUNT/GROUP over a big table on open).
