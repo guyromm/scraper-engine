@@ -3346,7 +3346,14 @@ function _zstdFrameStarts(buf, from) {
 // marked failed (6x since 01:17Z), each costing a re-download. Ingests now wait their turn in one chain. A file
 // that is already gone when its turn comes was ingested (and removed) by another path - e.g. the boot recovery
 // racing a download that finished in the same minutes - so it is a no-op, not an error.
-let _ingestChain = Promise.resolve();
+// TWO INGEST LANES (#20, 2026-12-02). A download holds its lane slot until its ingest ends, and one chain served both
+// lanes, so a rule-2 bulk (yad2 recs, 883,712 and then 359,496 rows) ingesting 16:35-19:19Z on 12-01 stopped EVERY table:
+// the small lane's next file waited in the chain holding the small slot. No ingest landed for 67 min, then only the next
+// bulk; IG/FB new rows reached gma6 with p95 6-12 h against the 2-3 h target. Each download lane now has its own chain
+// (the worker allows two batched sessions). Two files of the same table never ingest at once: a small-lane file of the
+// table the big lane is ingesting waits for that ingest. A file with no lane (manual, boot recovery) takes the big one.
+const _ingestChains = { big: Promise.resolve(), small: Promise.resolve() };
+const _ingestTable = { big: null, small: null };   // table each lane is ingesting right now
 // INGEST DISK GUARD (2026-10-28). The download guard below stops pieces arriving, but a file that already finished
 // was still written into the DB at full size: on dev-a, 825k IG liker rows and 602k yad2 rows were queued while the
 // disk ran out, OPFS was evicted and the DB lost. An ingest now waits while the headroom is under the same floor
@@ -3397,8 +3404,17 @@ async function ingestProvenance(peerId, peerName) {
   return { peerId, peerName, zipId: z.zipId, zipPeerIds: ids };
 }
 
-function queuedIngest(fileName, provenance) {
+function queuedIngest(fileName, provenance, lane = 'big') {
+  if (lane !== 'small') lane = 'big';
+  const other = lane === 'big' ? 'small' : 'big';
+  const table = parseTransferName(fileName)?.table || fileName;
   const run = async () => {
+    // same table in the other lane: wait for it, so one table is never ingested twice at once
+    while (_ingestTable[other] === table) await _ingestChains[other].catch(() => {});
+    _ingestTable[lane] = table;
+    try { return await runOne(); } finally { _ingestTable[lane] = null; }
+  };
+  const runOne = async () => {
     try {
       const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('snap-transfer');
       await dir.getFileHandle(fileName);
@@ -3414,8 +3430,8 @@ function queuedIngest(fileName, provenance) {
     const res = await ingestFileBatched(fileName, { includeOlder: false, includeSame: false, missingSightings }, provenance);
     return res && typeof res === 'object' ? { ...res, missingSightings } : res;
   };
-  const p = _ingestChain.then(run, run);
-  _ingestChain = p.catch(() => {});
+  const p = _ingestChains[lane].then(run, run);
+  _ingestChains[lane] = p.catch(() => {});
   return p;
 }
 
@@ -3551,7 +3567,7 @@ async function runAnalyzeOnce(dlKey, fileName) {
       let ingestResult = null;
       let ingestError = null;
       try {
-        ingestResult = await queuedIngest(fileName, await ingestProvenance(peerId, peerName));
+        ingestResult = await queuedIngest(fileName, await ingestProvenance(peerId, peerName), autoDlLane.get(dlKey));
       } catch (err) {
         // Whole-call failure (e.g. timeout). snap:ingest is best-effort internally,
         // so a thrown error here means the call itself failed before returning
