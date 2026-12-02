@@ -280,7 +280,12 @@ export async function runAppMigrations(db, opts) {
         const sp = `appmig_${String(slug).replace(/[^A-Za-z0-9_]/g, '_')}_${m.id}`;
         await db.query(`SAVEPOINT ${sp}`);
         try {
-          await execScript(db, prebuilt ? indexIfNotExists(xf(m.up)) : xf(m.up));
+          // CREATE INDEX runs as IF NOT EXISTS for every UP: while an earlier migration waited for consent, the
+          // TABLE / INDEX phases may already have built a later migration's objects (tables are generated IF NOT
+          // EXISTS, indexes were not), and the plain CREATE INDEX then failed 'already exists' and blocked the ledger
+          // for good (facebook 0002 on a dev host, 12-02). A same-named index with a different definition is still
+          // reported by the drift check below.
+          await execScript(db, indexIfNotExists(xf(m.up)));
           await record(db, slug, sha, 'up', entries[m.id], m, xf);
           if (prebuilt) L(`migration ${tag(m)} is heavy only for its index build, and every index it creates already exists: recorded without consent (nothing to build)`);
           await db.query(`RELEASE ${sp}`);
