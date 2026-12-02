@@ -2042,7 +2042,8 @@ async function llmStream(messages, { max_tokens = 512, temperature = 0.2, signal
 // (worker, read-only SQL), post {tool} (calling) + {table} (result) events, append results, repeat;
 // once the model answers WITHOUT tool_calls, stream that final answer as {delta}…{done}. On
 // disconnect the in-flight fetch is aborted. Non-tool chats stream directly (the old behavior).
-const ASSISTANT_SYSTEM = 'You are an assistant embedded in a data-collection browser extension. You can call the provided tools to query the user\'s collected data (WhatsApp messages, etc.). Prefer calling a tool over guessing. When a tool returns rows, briefly summarize them in prose — the UI renders the full table separately, so do not repeat every row. Be concise.';
+// SMALL-MODEL RULE 1 (guy 12-02, board #6600): no example values in a prompt; a small model copies them when unsure.
+const ASSISTANT_SYSTEM = 'You are an assistant embedded in a data-collection browser extension. You can call the provided tools to query the user\'s collected data. Prefer calling a tool over guessing. When a tool returns rows, briefly summarize them in prose — the UI renders the full table separately, so do not repeat every row. Be concise.';
 const MAX_TOOL_ROUNDS = 4;
 
 chrome.runtime.onConnect.addListener((port) => {
