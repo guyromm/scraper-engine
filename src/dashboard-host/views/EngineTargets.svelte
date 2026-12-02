@@ -34,7 +34,7 @@
   const sorted = (rows) => rows.map((r, i) => ({ r, i })).sort((a, b) =>
     (Number(b.r.due || 0) - Number(a.r.due || 0)) || ((ts(a.r.next_at) ?? Infinity) - (ts(b.r.next_at) ?? Infinity))
     || (Number(b.r.priority || 0) - Number(a.r.priority || 0)) || (a.i - b.i)).map((x) => x.r);
-  const visible = (r) => (!fDue || Number(r.due) === 1) && (!fq || `${r.target} ${r.note || ''}`.toLowerCase().includes(fq.toLowerCase()));
+  const visible = (r) => (!fDue || Number(r.due) === 1) && (!fq || `${r.target} ${r.owner || ''} ${r.note || ''}`.toLowerCase().includes(fq.toLowerCase()));
   const dueCount = (a) => a.lists.reduce((n, l) => n + l.rows.filter((r) => Number(r.due) === 1).length, 0);
 
   function setApp(v) { fApp = v; writeViewKey('tapp', v || null); }
@@ -62,12 +62,13 @@
     <h3><button class="link" onclick={() => onOpenApp(a.slug)}>{a.slug}</button> <span class="hint">{dueCount(a)} due</span></h3>
     {#each a.lists as l (l.label)}
       {@const rows = sorted(l.rows).filter(visible)}
+      {@const hasOwner = l.rows.some((r) => 'owner' in r)}
       <h4>{l.label} <span class="hint" class:slow={l.ms > 500}>
         {l.rows.length}{#if l.total != null && l.total > l.rows.length} of {l.total.toLocaleString()}{:else if l.rows.length >= l.limit} (limit {l.limit}){/if} · {l.ms} ms</span></h4>
       {#if l.error}<p class="err">{l.error}</p>{/if}
       {#if rows.length}
         <table>
-          <thead><tr><th>Target</th><th>On</th><th>Due</th><th>Next</th><th>Last visit</th><th>Yield</th><th>Backoff</th><th>Priority</th><th>Note</th></tr></thead>
+          <thead><tr><th>Target</th><th>On</th><th>Due</th><th>Next</th><th>Last visit</th><th>Yield</th><th>Backoff</th><th>Priority</th>{#if hasOwner}<th title="the instance that visits this target (empty = any)">Owner</th>{/if}<th>Note</th></tr></thead>
           <tbody>
             {#each rows as r, i (i)}
               <tr class:due={Number(r.due) === 1} class:off={r.enabled != null && Number(r.enabled) === 0}>
@@ -79,6 +80,7 @@
                 <td>{r.yield ?? ''}</td>
                 <td title={r.backoff_until || ''}>{ts(r.backoff_until) > Date.now() ? rel(r.backoff_until) : ''}</td>
                 <td>{r.priority ?? ''}</td>
+                {#if hasOwner}<td>{r.owner ?? ''}</td>{/if}
                 <td class="note">{r.note ?? ''}</td>
               </tr>
             {/each}
