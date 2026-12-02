@@ -169,6 +169,13 @@ const epochOf = (db) => db.d.prepare(`SELECT value FROM _meta WHERE key = ?`).ge
   x = await run(db, R2);
   ok(!x.blocked && x.applied.length === 1, `prebuilt index: recorded without consent (${JSON.stringify(x.blocked)} ${x.applied} ${x.errors.join(' | ')})`);
   ok(/:up$/.test(ledger(db).split(' ').filter((e) => e.startsWith('epochapp:')).pop()), `ledger has the up (${ledger(db)})`);
+  // a NON-heavy index migration whose index an earlier phase already built also records (no 'already exists' block)
+  writeFileSync(upP, readFileSync(upP, 'utf8').replace(/\n-- @heavy:[^\n]*/, ''));
+  const R3 = { ...files(NEW) };
+  db = mkdb(); await run(db, R1);
+  db.d.exec('CREATE INDEX thing_idx ON ep_thing (a, b)');
+  x = await run(db, R3);
+  ok(!x.blocked && x.applied.length === 1, `prebuilt index, plain migration: applied (${JSON.stringify(x.blocked)} ${x.errors.join(' | ')})`);
 }
 
 rmSync(tmp, { recursive: true, force: true });
