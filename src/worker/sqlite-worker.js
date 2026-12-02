@@ -21,7 +21,7 @@ import { generateMasterSecret, encryptJson, decryptJson, generateReaderKeyPair, 
 //   - acquireDbLock(): SQLite is single-writer; the app-level mutex still serializes
 //     BEGIN/COMMIT blocks so a heavy batched op and a stray query can't interleave
 //     transactions. (It is no longer guarding against WASM reentrancy crashes.)
-//   - Single-flight guards (_ingestInFlight / _dumpInFlight).
+//   - Single-flight guards (_ingestInFlight / _ingestSessionsLive / _dumpInFlight).
 //   - pgParams(): app SQL uses `?` placeholders; we convert to $1..$N which the
 //     sqlite-wasm bind array fills positionally.
 //   - The in-memory log ring + DB-persisted log table.
@@ -65,7 +65,13 @@ function acquireDbLock() {
 // At most ONE ingest and ONE seed-dump in flight at any moment. A second request of
 // the same kind is rejected (caller retries) rather than piling a second long op on
 // the worker. Different kinds (one ingest + one dump) may both be in flight.
-let _ingestInFlight = false;
+// TWO BATCHED INGEST SESSIONS (#20, 2026-12-02): the P2P node ingests in two lanes, big and small, and never two
+// files of the same table at once. A rule-2 bulk ingest of 0.4-0.9M rows held the single slot 67-96 min on 12-01 and
+// every small table's hourly tail waited behind it (p95 6-12 h). Each session has its own accumulator and every batch
+// takes the DB mutex on its own, so the two interleave batch by batch. The whole-file snap:ingest stays exclusive.
+let _ingestInFlight = false;                 // a whole-file snap:ingest is running
+const _ingestSessionsLive = new Set();       // batched ingest sessions between begin and end/abort
+const INGEST_SESSIONS_MAX = 2;
 let _dumpInFlight = false;
 // rExportRun (rbackup:start) runs DETACHED and is retained here so it is not GC'd/abandoned after the
 // message handler returns (see the rbackup:start handler). At most one export in flight — a second
@@ -1631,7 +1637,7 @@ self.onmessage = async (e) => {
       }
 
       case 'snap:ingest': {
-        if (_ingestInFlight) { result = { error: 'an ingest is already in progress' }; break; }
+        if (_ingestInFlight || _ingestSessionsLive.size) { result = { error: 'an ingest is already in progress' }; break; }
         _ingestInFlight = true;
         try {
           const onProgress = (p) => self.postMessage({ type: 'snap:progress', ...p });
@@ -1643,10 +1649,10 @@ self.onmessage = async (e) => {
       }
 
       // Streaming ingest (no OPFS staging): the dashboard decodes the file and posts row
-      // batches. begin → N× batch → end. _ingestInFlight guards concurrent ingests.
+      // batches. begin → N× batch → end. Up to INGEST_SESSIONS_MAX sessions (see the guards at the top).
       case 'snap:ingest-batch-begin': {
-        if (_ingestInFlight) { result = { error: 'an ingest is already in progress' }; break; }
-        _ingestInFlight = true;
+        if (_ingestInFlight || _ingestSessionsLive.size >= INGEST_SESSIONS_MAX) { result = { error: 'an ingest is already in progress' }; break; }
+        _ingestSessionsLive.add(payload.sessionId);
         ingestBatchBegin(payload.sessionId, payload.opts, payload.provenance);
         result = { ok: true };
         break;
@@ -1660,13 +1666,13 @@ self.onmessage = async (e) => {
         try {
           result = await ingestBatchEnd(db, payload.sessionId);
         } finally {
-          _ingestInFlight = false;
+          _ingestSessionsLive.delete(payload.sessionId);
         }
         break;
       }
       case 'snap:ingest-batch-abort': {
         ingestBatchAbort(payload.sessionId);
-        _ingestInFlight = false;
+        _ingestSessionsLive.delete(payload.sessionId);
         result = { ok: true };
         break;
       }
