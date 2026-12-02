@@ -125,6 +125,25 @@ const epochOf = (db) => db.d.prepare(`SELECT value FROM _meta WHERE key = ?`).ge
   ok(!x.applied.length && ledger(db) === before && epochOf(db) === null, `nothing recorded or applied (${ledger(db)}; epoch ${epochOf(db)})`);
   ok(cols(db) === 'id,a', `no column added by drift heal (${cols(db)})`);
 }
+// 3b: install at the old head with a STRAY column no history entry ever declared (gma6's all-NULL "ts", #6333)
+//     -> re-baselines anyway, the column stays, a warning names it; the new migration still runs
+{
+  const db = mkdb();
+  await run(db, V0); await run(db, V1);
+  db.d.exec(`ALTER TABLE ep_thing ADD COLUMN "ts" TEXT`);
+  const x = await run(db, R1);
+  ok(x.mode === 'rebaseline' && x.applied.join() === '1', `stray column does not block the re-baseline (${x.mode} ${x.applied}; ${x.errors.join(' | ')})`);
+  ok(x.warnings.some((w) => /stray live column.*thing\.ts/.test(w)), `stray column reported (${x.warnings.join(' | ')})`);
+  ok(cols(db) === 'id,a,b,ts,c', `stray column left in place (${cols(db)})`);
+}
+// 3c: a column MISSING on the live side still blocks (only extra, never-declared columns are ignored)
+{
+  const db = mkdb();
+  await run(db, V0); await run(db, V1);
+  db.d.exec(`ALTER TABLE ep_thing ADD COLUMN "ts" TEXT`); db.d.exec(`ALTER TABLE ep_thing DROP COLUMN b`);
+  const x = await run(db, R1);
+  ok(x.mode === 'rebaseline-unmatched' && x.blocked, `missing column still blocks (${x.mode})`);
+}
 // 5: fresh DB on the new history
 {
   const db = mkdb();
