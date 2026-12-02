@@ -28,6 +28,13 @@ function rejectedColumns(id) { let s = _rejectedCols.get(id); if (!s) _rejectedC
 let queryWorker = null;   // (sql, params) → { rows }
 let execWorker = null;    // (type, payload) → result   (type 'db:exec' / 'db:query')
 
+// PUSH OUTCOMES GO TO THE log TABLE (source 'sync-push'). last_error is cleared by the next good batch, and
+// console output dies with the offscreen document, so a remote that saw an HTTP 400 had nothing to ask us
+// about: the response body was gone (thread #6517). The body is PostgREST's error JSON, never the payload.
+function dbLog(level, msg) {
+  try { queryWorker?.(`INSERT INTO log (source, level, msg) VALUES ('sync-push', ?, ?)`, [level, String(msg).slice(0, 500)])?.catch?.(() => {}); } catch {}
+}
+
 import { ENGINE_OWNED_COLUMNS } from '../shared/app-schema.js';
 
 // Columns NEVER sent to a PostgREST remote. The remote table is a 1:1 schema: any column it lacks makes
@@ -608,6 +615,7 @@ async function pushRemote(remote, drainHard = false) {
         if (col && !drop.has(col)) {
           drop.add(col);
           console.warn(`[sync-push] remote #${remote.id} has no column '${col}' — omitting it from pushes to this remote`);
+          dbLog('warn', `${remote.name} (#${remote.id}): HTTP 400 PGRST204, remote has no column '${col}'; resending the batch without it`);
           return sendBatch(rowsToSend);
         }
       }
@@ -620,6 +628,7 @@ async function pushRemote(remote, drainHard = false) {
         return { landed: a.landed + b.landed, skipped: a.skipped + b.skipped };
       }
       const err = new Error(`push HTTP ${resp.status}: ${t.slice(0, 200)}`);  // real error → bubble up
+      dbLog('error', `${remote.name} (#${remote.id}): ${rowsToSend.length} row(s) rejected, HTTP ${resp.status}: ${t.slice(0, 300)} (watermark not advanced; retried next tick)`);
       err._httpStatus = resp.status;
       throw err;
     };
@@ -630,7 +639,10 @@ async function pushRemote(remote, drainHard = false) {
     // over the whole batch (`rows`), so a keyless row can never pin the export.
     const keyless = keyCols && keyCols.length ? rows.filter((r) => keyCols.some((c) => r[c] == null || r[c] === '')) : [];
     const toSend = keyless.length ? rows.filter((r) => !keyless.includes(r)) : rows;
-    if (keyless.length) console.warn(`[sync-push] ${remote.name}: skipped ${keyless.length} row(s) with a NULL key (${keyCols.join(', ')})`);
+    if (keyless.length) {
+      console.warn(`[sync-push] ${remote.name}: skipped ${keyless.length} row(s) with a NULL key (${keyCols.join(', ')})`);
+      dbLog('warn', `${remote.name} (#${remote.id}): skipped ${keyless.length} row(s) with a NULL key (${keyCols.join(', ')})`);
+    }
 
     // DURABLE PROGRESS PER CHUNK (2026-11-08, board #67/4). The watermark used to move only after the WHOLE batch
     // landed. A batch of wide rows is many 2 MB requests, and on a slow, lossy link (dev-a's wifi, ~60 KB/s) one
