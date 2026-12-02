@@ -73,6 +73,25 @@ const rowsOf = async (db, sql, params = []) => ((await db.query(sql, params))?.r
 // ~1.6 min, holding the one connection 45 s each time and never applying. exec() is deliberately unarmed for
 // DDL/migrations. Heaviness is gated separately (@heavy / @destructive consent), not by a timeout.
 const execUnarmed = (db, s) => (typeof db.exec === 'function' ? db.exec(s) : db.query(s));
+// A HEAVY migration whose UP only creates indexes that ALREADY exist has nothing heavy left to do (2026-12-02): e.g.
+// facebook 0006, whose index an older engine built from schema/*.INDEX.sql at pull time while the migration waited
+// for consent. Consent would then fail on "index already exists" and block every later migration. Such a migration
+// is recorded with its CREATE INDEX made IF NOT EXISTS. Any other statement (or a missing index) keeps the gate.
+const CREATE_INDEX_RE = /^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?/i;
+function indexIfNotExists(sql) { return sql.replace(/CREATE\s+(UNIQUE\s+)?INDEX\s+(?!IF\s+NOT\s+EXISTS)/gi, (m0) => m0 + 'IF NOT EXISTS '); }
+async function indexesAlreadyBuilt(db, sql) {
+  const stmts = splitStatements(sql).map((x) => x.replace(/^(\s*--[^\n]*\n)+/, '').trim()).filter(Boolean);
+  if (!stmts.length) return false;
+  for (const st of stmts) {
+    const mm = st.match(CREATE_INDEX_RE);
+    if (!mm) return false;
+    try {
+      const r = await db.query(`SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?`, [mm[1]]);
+      if (!r?.rows?.length) return false;
+    } catch { return false; }
+  }
+  return true;
+}
 async function execScript(db, sql) { for (const s of splitStatements(sql)) await execUnarmed(db, s); }
 const sortedSig = (spec) => { const s = specColumnSignature(stripImportColumns(spec)); return JSON.stringify(Object.keys(s).sort().map((k) => [k, s[k]])); };
 // The live shape for matching against schema-history entries, minus STRAY columns: live columns that NO entry of
@@ -251,7 +270,8 @@ export async function runAppMigrations(db, opts) {
       for (const v of viewNames) { try { await db.query(`DROP VIEW IF EXISTS "${prefix + v}"`); } catch {} }
       for (const m of pending) {
         const heavyWhy = heavyReason(m, bigTables);
-        if ((m.destructive || heavyWhy) && !(await hasConsent(db, slug, m.id))) {
+        const prebuilt = !m.destructive && heavyWhy && await indexesAlreadyBuilt(db, xf(m.up));
+        if ((m.destructive || heavyWhy) && !prebuilt && !(await hasConsent(db, slug, m.id))) {
           const kind = [m.destructive && 'DESTRUCTIVE', heavyWhy && 'HEAVY'].filter(Boolean).join(' + ');
           res.blocked = { id: m.id, reason: `${kind.toLowerCase()} migration awaiting consent` };
           L(`migration ${tag(m)} is ${kind} (${[m.destructive && m.reason, heavyWhy].filter(Boolean).join('; ')}) — NOT auto-applied. It and every later migration wait for consent: scraper:migrate-consent {slug:'${slug}', id:${m.id}}. ${slug === 'engine' ? 'The engine' : 'The app'} may misbehave on the old schema until then.`, 'error');
@@ -260,8 +280,9 @@ export async function runAppMigrations(db, opts) {
         const sp = `appmig_${String(slug).replace(/[^A-Za-z0-9_]/g, '_')}_${m.id}`;
         await db.query(`SAVEPOINT ${sp}`);
         try {
-          await execScript(db, xf(m.up));
+          await execScript(db, prebuilt ? indexIfNotExists(xf(m.up)) : xf(m.up));
           await record(db, slug, sha, 'up', entries[m.id], m, xf);
+          if (prebuilt) L(`migration ${tag(m)} is heavy only for its index build, and every index it creates already exists: recorded without consent (nothing to build)`);
           await db.query(`RELEASE ${sp}`);
           res.applied.push(m.id);
           L(`applied migration ${tag(m)}${m.destructive ? ' (destructive, consented)' : ''}`);
