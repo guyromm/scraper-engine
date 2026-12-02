@@ -3349,7 +3349,7 @@ function _zstdFrameStarts(buf, from) {
 // TWO INGEST LANES (#20, 2026-12-02). A download holds its lane slot until its ingest ends, and one chain served both
 // lanes, so a rule-2 bulk (yad2 recs, 883,712 and then 359,496 rows) ingesting 16:35-19:19Z on 12-01 stopped EVERY table:
 // the small lane's next file waited in the chain holding the small slot. No ingest landed for 67 min, then only the next
-// bulk; IG/FB new rows reached gma6 with p95 6-12 h against the 2-3 h target. Each download lane now has its own chain
+// bulk; IG/FB new rows reached dev-b with p95 6-12 h against the 2-3 h target. Each download lane now has its own chain
 // (the worker allows two batched sessions). Two files of the same table never ingest at once: a small-lane file of the
 // table the big lane is ingesting waits for that ingest. A file with no lane (manual, boot recovery) takes the big one.
 const _ingestChains = { big: Promise.resolve(), small: Promise.resolve() };
