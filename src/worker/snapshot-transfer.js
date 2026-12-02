@@ -411,13 +411,15 @@ async function catalogRowCount(db, name) {
   const top = Number((await db.query(`SELECT MAX(rowid) AS m FROM "${name}"`)).rows[0]?.m) || 0;
   let rows;
   if (prev && Number.isFinite(prev.rows) && Number.isFinite(prev.maxRowid) && top >= prev.maxRowid) {
-    // A table that has never had a gap (count == max rowid: every big append-only table here) gets a big new range
-    // counted as the rowid difference. COUNT(*) over the range reads every leaf page of those rows, and the yad2
-    // real-estate rows are wide: 39 s for one rule-2 ingest's range (2026-12-01). Tables with gaps (ig_post_likers
-    // replaces rows) and small ranges keep the exact count.
-    const dense = prev.rows === prev.maxRowid && top - prev.maxRowid > 100000;
+    // A big new range is counted as the rowid difference, never by COUNT(*): that reads every leaf page of those rows,
+    // and the yad2 real-estate rows are wide (39 s for one rule-2 ingest's range, 2026-12-01). It must not depend on
+    // the table being gap-free: a table with a few old gaps took the exact path over a 1.8M-row range on 2026-12-02 and
+    // held the connection about 12 minutes, which stopped capture. This count is only the catalog's advertised size,
+    // so the rowid difference (exact for appended rows, a slight over-count where new rows were replaced) is enough.
+    // Small ranges keep the exact count.
+    const big = top - prev.maxRowid > 100000;
     rows = prev.rows + (top > prev.maxRowid
-      ? (dense ? top - prev.maxRowid
+      ? (big ? top - prev.maxRowid
         : Number((await db.query(`SELECT COUNT(*) AS c FROM "${name}" WHERE rowid > $1`, [prev.maxRowid])).rows[0]?.c) || 0)
       : 0);
   } else {
