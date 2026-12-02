@@ -75,6 +75,23 @@ const rowsOf = async (db, sql, params = []) => ((await db.query(sql, params))?.r
 const execUnarmed = (db, s) => (typeof db.exec === 'function' ? db.exec(s) : db.query(s));
 async function execScript(db, sql) { for (const s of splitStatements(sql)) await execUnarmed(db, s); }
 const sortedSig = (spec) => { const s = specColumnSignature(stripImportColumns(spec)); return JSON.stringify(Object.keys(s).sort().map((k) => [k, s[k]])); };
+// The live shape for matching against schema-history entries, minus STRAY columns: live columns that NO entry of
+// the history ever declared on that table (e.g. an all-NULL "ts" on gma6's fb_comments/fb_reactions_snapshot from an
+// old ingest, thread #6333). They block every match although no migration of this app can be about them; they are
+// left in place and reported, the same way ENGINE_OWNED_COLUMNS / import columns are not part of the shape.
+async function liveSigForMatch(q, prefix, tables, entries) {
+  const spec = await introspectSpec(q, { prefix, tables });
+  const ever = {};
+  for (const e of entries) for (const [t, v] of Object.entries(e.spec.tables || {})) {
+    const set = (ever[t] ??= new Set()); for (const c of Object.keys(v.columns || {})) set.add(c);
+  }
+  const stray = [];
+  for (const [t, v] of Object.entries(spec.tables || {})) {
+    if (!ever[t]) continue;
+    for (const c of Object.keys(v.columns || {})) if (!ever[t].has(c)) { stray.push(`${t}.${c}`); delete v.columns[c]; }
+  }
+  return { sig: sortedSig(spec), stray };
+}
 
 export function consentKey(slug, id) { return `app_migration_consent:${slug}:${id}`; }
 export function epochKey(slug) { return `app_migration_epoch:${slug}`; }
@@ -160,7 +177,8 @@ export async function runAppMigrations(db, opts) {
   if (ledger.length && pkgEpoch > curEpoch) {
     // Find the newest entry of the NEW history whose shape matches the live tables (normally entry 0, the
     // baseline, when this DB is at the last migration of the old history).
-    const liveSig = sortedSig(await introspectSpec(q, { prefix, tables: [...histTables] }));
+    const { sig: liveSig, stray } = await liveSigForMatch(q, prefix, [...histTables], entries);
+    if (stray.length) { const w = `stray live column(s) no schema-history entry ever declared, ignored for matching and left in place: ${stray.join(', ')}`; res.warnings.push(w); L(w, 'warn'); }
     let match = -1;
     for (let i = entries.length - 1; i >= 0; i--) if (sortedSig(entries[i].spec) === liveSig) { match = i; break; }
     if (match < 0) {
@@ -194,7 +212,8 @@ export async function runAppMigrations(db, opts) {
     if (!existing.length) {
       res.mode = 'fresh';
     } else {
-      const liveSig = sortedSig(await introspectSpec(q, { prefix, tables: [...histTables] }));
+      const { sig: liveSig, stray } = await liveSigForMatch(q, prefix, [...histTables], entries);
+      if (stray.length) { const w = `stray live column(s) no schema-history entry ever declared, ignored for matching and left in place: ${stray.join(', ')}`; res.warnings.push(w); L(w, 'warn'); }
       let match = -1;
       for (let i = entries.length - 1; i >= 0; i--) if (sortedSig(entries[i].spec) === liveSig) { match = i; break; }
       if (match >= 0) {
