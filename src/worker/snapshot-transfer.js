@@ -1046,13 +1046,26 @@ export async function snapshotAnalyze(db, filenames, log, onProgress, { keepFile
     for (const r of ids) { const k = rowKey(r); if (!uniqKeys.has(k)) uniqKeys.set(k, r.keyVals); }
     const allKeys = [...uniqKeys.values()];
     const localMap = new Map();               // k(string) → {min, max}
+    // MIN/MAX PER KEY BY INDEX SEEK (2026-12-02). The GROUP BY form read every stored sighting of every key in the batch.
+    // Rule 2 keeps every sighting, so a yad2 listing carries ~1,400 rows: 200 keys read 281,562 rows (778 ms) and a
+    // 2,000-key batch held the DB 5-11 s, several times per analysis, every ~30 min (dev-b slow_op_log). With the key
+    // index (key cols, then observedAt) a correlated MIN and MAX are two seeks per key: the same 200 keys in 175 ms,
+    // identical results. Without such an index a per-key subquery would scan once per key, so the GROUP BY stays there.
+    const idxClause = await keyIndexClause(db, tableName, keyCols, observedAt);
+    const kCols = keyCols.map((c, i) => `k${i}`);
+    const keyEq = (alias) => keyCols.map((c, i) => `${alias}.${qcol(c)} = k.${kCols[i]}`).join(' AND ');
     for (let t = 0; t < allKeys.length; t += KEY_BATCH) {
       const keyBatch = allKeys.slice(t, t + KEY_BATCH);
       const params = [];
       for (const kv of keyBatch) for (const v of kv) params.push(v);
-      const localResult = await pacedQuery(
-        `SELECT ${colList(keyCols)}, MIN(${qcol(observedAt)}) AS min_seen, MAX(${qcol(observedAt)}) AS max_seen
-         FROM "${tableName}"${await keyIndexClause(db, tableName, keyCols, observedAt)} WHERE (${colList(keyCols)}) IN (${keyTupleValues(keyBatch.length, keyCols.length, 1)}) GROUP BY ${colList(keyCols)}`,
+      const localResult = await pacedQuery(idxClause
+        ? `WITH k(${kCols.join(', ')}) AS (${keyTupleValues(keyBatch.length, keyCols.length, 1)})
+           SELECT * FROM (SELECT ${keyCols.map((c, i) => `k.${kCols[i]} AS ${qcol(c)}`).join(', ')},
+             (SELECT MIN(a.${qcol(observedAt)}) FROM "${tableName}" a${idxClause} WHERE ${keyEq('a')}) AS min_seen,
+             (SELECT MAX(b.${qcol(observedAt)}) FROM "${tableName}" b${idxClause} WHERE ${keyEq('b')}) AS max_seen
+           FROM k) WHERE min_seen IS NOT NULL`
+        : `SELECT ${colList(keyCols)}, MIN(${qcol(observedAt)}) AS min_seen, MAX(${qcol(observedAt)}) AS max_seen
+         FROM "${tableName}" WHERE (${colList(keyCols)}) IN (${keyTupleValues(keyBatch.length, keyCols.length, 1)}) GROUP BY ${colList(keyCols)}`,
         params
       );
       for (const r of localResult.rows) {
