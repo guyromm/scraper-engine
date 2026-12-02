@@ -84,7 +84,7 @@ function mkdb() {
 }
 const logs = [];
 async function run(db, ft) {
-  const schemaSql = Object.entries(ft).filter(([p]) => p.startsWith('schema/')).map(([, t]) => t.replace(/CREATE TABLE IF NOT EXISTS thing/, 'CREATE TABLE IF NOT EXISTS ep_thing'));
+  const schemaSql = Object.entries(ft).filter(([p]) => p.startsWith('schema/') && p.endsWith('.TABLE.sql')).map(([, t]) => t.replace(/CREATE TABLE IF NOT EXISTS thing/, 'CREATE TABLE IF NOT EXISTS ep_thing'));
   return runAppMigrations(db, {
     slug: 'epochapp', sha: 'x', prefix: 'ep_', fileTexts: ft, manifest: {},
     xf: (s) => s.replace(/\bthing\b/g, 'ep_thing'), log: (_k, m, l) => logs.push(`${l}: ${m}`),
@@ -150,6 +150,25 @@ const epochOf = (db) => db.d.prepare(`SELECT value FROM _meta WHERE key = ?`).ge
   const x = await run(db, R1);
   ok(x.mode === 'fresh' && epochOf(db) === '1' && cols(db) === 'id,a,b,c', `fresh install at epoch 1 (${x.mode}, epoch ${epochOf(db)}, ${cols(db)})`);
   ok(ledger(db) === 'epochapp:0:fresh epochapp:1:fresh', `fresh ledger (${ledger(db)})`);
+}
+
+// 7: a HEAVY index-only migration (facebook 0006, thread #6429): if its index already exists (an older engine built it
+//    from schema/*.INDEX.sql while the migration waited) it is recorded without consent; if missing, it still waits.
+{
+  writeFileSync(join(NEW, 'schema/thing_idx.INDEX.sql'), 'CREATE INDEX IF NOT EXISTS thing_idx ON thing (a, b);\n');
+  gen(NEW, 'add_idx');
+  const up = readdirSync(join(NEW, 'migrations')).find((f) => /_add_idx\.up\.sql$/.test(f));
+  const upP = join(NEW, 'migrations', up);
+  writeFileSync(upP, readFileSync(upP, 'utf8').replace('-- @destructive: no', '-- @destructive: no\n-- @heavy: yes — test: index build'));
+  const R2 = { ...files(NEW) };
+  let db = mkdb(); await run(db, R1);
+  let x = await run(db, R2);
+  ok(x.blocked && !x.applied.length, `missing index: heavy migration waits for consent (${JSON.stringify(x.blocked)})`);
+  db = mkdb(); await run(db, R1);
+  db.d.exec('CREATE INDEX thing_idx ON ep_thing (a, b)');
+  x = await run(db, R2);
+  ok(!x.blocked && x.applied.length === 1, `prebuilt index: recorded without consent (${JSON.stringify(x.blocked)} ${x.applied} ${x.errors.join(' | ')})`);
+  ok(/:up$/.test(ledger(db).split(' ').filter((e) => e.startsWith('epochapp:')).pop()), `ledger has the up (${ledger(db)})`);
 }
 
 rmSync(tmp, { recursive: true, force: true });

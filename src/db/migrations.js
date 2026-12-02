@@ -59,6 +59,26 @@ const ENGINE_MIG_FILES = Object.fromEntries(
 const ENGINE_MIG_MANIFEST = { migrations: { dir: ENGINE_MIG_DIR } };
 const engineSha = () => (typeof __BUILD_SHA__ !== 'undefined' ? __BUILD_SHA__ : null);
 
+// INDEX PHASE vs a BLOCKED migration (2026-12-02, thread #6429). The schema's *.INDEX.sql files are applied with
+// CREATE INDEX IF NOT EXISTS after the migration runner. When the runner stopped at a migration awaiting consent
+// (heavy / destructive), an index that migration (or a later one) creates is still missing, and this phase used to
+// build it anyway, so a migration declared @heavy for its index build ran at pull time without consent: facebook
+// 0006 (rgq_snapshot_hist_idx) held a dev host's DB 147 s. While a migration is blocked, only indexes that already
+// exist are (re)asserted; a missing one waits for its migration. Fresh installs and unblocked runs are unchanged.
+async function applyIndexPhase(db, entries, xf, prefix, migRes, log, who) {
+  let have = null;
+  if (migRes?.blocked) {
+    try { have = new Set(((await db.query(`SELECT name FROM sqlite_master WHERE type = 'index'`)).rows || []).map((r) => r.name)); } catch { have = new Set(); }
+  }
+  for (const { sql, name } of entries) {
+    if (have && name && !have.has(prefix + name) && !have.has(name)) {
+      if (log) log('migrate', `${who}: index ${prefix + name} not built: migration ${migRes.blocked.id} is blocked (${migRes.blocked.reason}); it is built when the migrations run`, 'warn');
+      continue;
+    }
+    await execStatements(db, xf(sql));
+  }
+}
+
 // Create the engine-core schema with the engine migrations run around its TABLE phase (same shape as
 // applyScraperPackage for an app). Returns the runner's result. A blocked/failed migration is recorded in
 // _meta 'engine_migration_blocked' (JSON) so monitors can surface it; cleared once nothing is blocked.
@@ -76,7 +96,7 @@ async function applyEngineSchema(db, log) {
     log('migrate', `engine: migration runner crashed (${e?.message || e}) — creating tables without migrations`, 'error');
     await createTables();
   }
-  for (const { sql } of ph.INDEX) await execStatements(db, cleanSql(sql));
+  await applyIndexPhase(db, ph.INDEX, cleanSql, '', res, log, 'engine');
   for (const { sql, name } of ph.VIEW) {
     if (name) await db.query(`DROP VIEW IF EXISTS "${name}"`);
     await execStatements(db, cleanSql(sql));
@@ -287,7 +307,7 @@ export async function applyScraperPackage(db, files, manifest, log, { slug = nul
     try { await reconcileTableColumns(db, prefix + name, xf(sql), log); }
     catch (e) { if (log) log('scraper', `column reconcile skipped for ${prefix + name}: ${String(e?.message || e).slice(0, 120)}`); }
   }
-  for (const { sql } of ph.INDEX) await execStatements(db, xf(sql));
+  await applyIndexPhase(db, ph.INDEX, xf, prefix, migrations, log, slug || prefix);
   for (const { sql, name } of ph.VIEW) {
     if (name) await db.query(`DROP VIEW IF EXISTS "${prefix + name}"`);
     await execStatements(db, xf(sql));
