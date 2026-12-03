@@ -208,6 +208,9 @@ worker.onmessage = (e) => {
     // Only when the in-flight op could be the one reporting: with detached ops running alongside, their
     // progress would otherwise hide a genuinely stuck ordinary op from the watchdog.
     if (!detachedIds.size) _lastDispatchAt = Date.now();
+    // Progress carries the op, not the call, so it re-arms every pending call of that op (an analyze is rarely
+    // running twice; one stuck next to a progressing one keeps waiting, the cost of not tagging calls).
+    if (rest.type === 'snap:progress' && rest.op === 'analyze') for (const m of pending.values()) if (m.type === 'snap:analyze' && m.rearm) m.rearm();
     chrome.runtime.sendMessage(rest).catch(() => {});
     return;
   }
@@ -578,10 +581,18 @@ function execWorker(type, payload = {}) {
         if (elapsed > 5000) console.log(`[offscreen] execWorker ${type} took ${(elapsed/1000).toFixed(1)}s (queue+exec)`);
         resolve(data);
       },
+      type,
       onDispatch: () => {
         const queueWait = Date.now() - enqueueAt;
         if (queueWait > 2000) console.log(`[offscreen] execWorker ${type} waited ${(queueWait/1000).toFixed(1)}s in queue`);
-        timer = setTimeout(() => {
+        // A PROGRESSING ANALYZE IS NOT TIMED OUT (2026-12-03). The 10-min ceiling counted from dispatch, so an analyze of a
+        // 2M-row ids range that took longer under load (the nightly backup's dumps running alongside) was given up while
+        // the worker kept running it. The caller then counted a failure, downloaded the range again 10 min later and
+        // queued a second analyze of the same file next to the first: 04:03-05:58Z every attempt timed out, the stacked
+        // analyses held the DB, and no seed was cut for 2.5 h. A snap:progress from the worker's analyze now re-arms
+        // the timer (onProgressFor below), so the ceiling means "no progress for 10 min".
+        if (type === 'snap:analyze') meta.rearm = () => { if (!meta.aborted) { clearTimeout(timer); timer = setTimeout(onTimeout, timeoutMs); } };
+        const onTimeout = () => {
           meta.aborted = true;
           // DROP THE PENDING ENTRY (2026-11-08). It held this call's resolve closure, and through it the whole
           // payload: a timed-out snap:ingest-batch the worker never answered kept 2,000 rows (1.25 GB) alive for good.
@@ -590,7 +601,8 @@ function execWorker(type, payload = {}) {
           pending.delete(meta._id);
           console.error(`[offscreen] execWorker TIMEOUT: ${type} (queued ${(queueWait/1000).toFixed(1)}s ago, dispatch ${((Date.now()-enqueueAt-queueWait)/1000).toFixed(1)}s ago)`);
           reject(new Error(`execWorker timeout: ${type}`));
-        }, timeoutMs);
+        };
+        timer = setTimeout(onTimeout, timeoutMs);
       },
     };
     enqueue({ type, ...payload }, meta);

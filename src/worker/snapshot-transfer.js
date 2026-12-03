@@ -500,7 +500,13 @@ export async function snapshotDump(db, tables, timeRange, log, onProgress, yield
   try {
     const stale = [];
     for await (const [name, handle] of dir) {
-      if (handle.kind === 'file' && (name.endsWith('.data.jsonl.zst') || name.endsWith('.ids.jsonl.zst'))) stale.push(name);
+      if (handle.kind !== 'file' || !(name.endsWith('.data.jsonl.zst') || name.endsWith('.ids.jsonl.zst'))) continue;
+      // A P2P download staged for analyze/ingest (`<peer>_<seed>__<table>.<flavor>.jsonl.zst`) is not a leftover: the
+      // offscreen still owns it (its analyze or ingest may be queued or running). Deleting it made the nightly
+      // backup's dumps fail every range pull that landed during the backup ("A requested file or directory could
+      // not be found", 12-03 03:23, 06:27, 06:47Z). The P2P side removes its own files after use.
+      if (/^[A-Za-z0-9]+_\d+__/.test(name)) continue;
+      stale.push(name);
     }
     for (const name of stale) { try { await dir.removeEntry(name); } catch {} }
     if (stale.length) log('snap-dump', `cleared ${stale.length} stale transfer file(s) before dump`);
