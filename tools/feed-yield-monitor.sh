@@ -135,11 +135,12 @@ while true; do
   if [ "$(q "SELECT COALESCE((SELECT value FROM _meta WHERE key='ig_autocollect'),'1')")" = "0" ]; then
     say "ig posts: ig_autocollect=0 (autocollection paused) — yield not expected"
   else
-  ip=$(q "WITH t AS (SELECT DISTINCT post_pk FROM ig_profile_posts_snapshot INDEXED BY ig_profile_posts_snapshot_reqid_idx WHERE req_id > (SELECT MAX(id) FROM r) - ${IG_TAIL_CAPS:-400000} AND seen_at >= datetime('now','-$WIN_H hours')) SELECT COUNT(*) FROM t WHERE NOT EXISTS (SELECT 1 FROM ig_profile_posts_snapshot p WHERE p.post_pk=t.post_pk AND p.seen_at < datetime('now','-$WIN_H hours'))")
-  # Coverage: the tail must reach past the window start, else the count is UNMEASURED (not zero/low).
-  cov=$(q "SELECT COUNT(*) FROM (SELECT 1 FROM ig_profile_posts_snapshot INDEXED BY ig_profile_posts_snapshot_reqid_idx WHERE req_id > (SELECT MAX(id) FROM r) - ${IG_TAIL_CAPS:-400000} AND seen_at < datetime('now','-$WIN_H hours') LIMIT 1)")
-  if [ -z "$ip" ] || [ -z "$cov" ]; then P+=("ig posts: yield UNMEASURED (query failed — DB busy/down?), not zero")
-  elif [ "$cov" = "0" ]; then P+=("ig posts: yield UNMEASURED — ${WIN_H}h of rows exceeds IG_TAIL_CAPS=${IG_TAIL_CAPS:-400000} captures; raise it")
+  # By SEEN_AT INDEX, own captures only (2026-12-03): the req_id tail (IG_TAIL_CAPS=400000 local capture ids) had grown
+  # to ~10 days of captures at today's rate, ~482k rows for a 24 h question: 12-18 s every 15 min (slow_op_log), timing
+  # out the FB collector's queries. seen_idx exists now, and peer rows carry negative req_ids, so `req_id > 0` keeps
+  # our own captures: ~34k rows, 0.27 s, same count. The window is complete by construction, so no coverage check.
+  ip=$(q "WITH t AS (SELECT DISTINCT post_pk FROM ig_profile_posts_snapshot INDEXED BY ig_profile_posts_snapshot_seen_idx WHERE seen_at >= datetime('now','-$WIN_H hours') AND req_id > 0) SELECT COUNT(*) FROM t WHERE NOT EXISTS (SELECT 1 FROM ig_profile_posts_snapshot p WHERE p.post_pk=t.post_pk AND p.seen_at < datetime('now','-$WIN_H hours'))")
+  if [ -z "$ip" ]; then P+=("ig posts: yield UNMEASURED (query failed — DB busy/down?), not zero")
   elif [ "$ip" = "0" ]; then P+=("ig posts: 0 NEW posts discovered in ${WIN_H}h"); fi
   fi
 
