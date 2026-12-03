@@ -513,6 +513,10 @@ async function pushRemote(remote, drainHard = false) {
           }
         } catch {}
       }
+      // Nothing to send at all: same as the filtered-window case above, an older send error no longer describes
+      // pending work. Without this a remote with no new rows kept a network outage's "Failed to fetch" forever
+      // (12-03: the reactions remote, backlog 0, re-alarmed every cycle after the link came back).
+      if (state.last_error) { await setState(remote.id, { last_error: null }); state = { ...state, last_error: null }; }
       break;
     }
 
