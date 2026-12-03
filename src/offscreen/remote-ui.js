@@ -14,7 +14,20 @@ const BCAST_RE = /(^|[:-])(state|progress|run-progress|download-done|done|chunk|
 let queryWorker = null, ws = null, cfg = null, backoff = 1000, started = false;
 const ports = new Map();   // pid -> chrome.runtime.Port
 
-const send = (o) => { try { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); } catch {} };
+const send = (o) => { try { if (ws && ws.readyState === 1) { ws.send(JSON.stringify(o)); return true; } } catch {} return false; };
+// LOST REQUESTS (2026-12-03): twice a relayed request got no answer at all (12-02 18:09Z scraper:list-summaries,
+// 12-03 04:34Z snap:seed-histogram); the relay gave up after 180 s with a bare "timeout" while the DB was not blocked,
+// and nothing on this side said why. chrome.runtime.sendMessage has no timeout (a handler that never answers leaves it
+// pending for good), and send() dropped a reply silently when the socket had reconnected meanwhile. Now a request
+// gets REQ_DEADLINE_MS (below the relay's 180 s) and a named error, and a hung, slow or undeliverable reply is
+// logged in app_log (source remote-ui) with its message type and timing, so the next one shows where it stopped.
+const REQ_DEADLINE_MS = 170_000, SLOW_REQ_MS = 30_000;
+function logRemote(level, event, msg, fields) {
+  try {
+    queryWorker?.(`INSERT INTO app_log (scope, source, level, event, msg, fields) VALUES ('engine', 'remote-ui', ?, ?, ?, ?)`,
+      [level, event, String(msg).slice(0, 300), JSON.stringify(fields || {})])?.catch?.(() => {});
+  } catch {}
+}
 const isBroadcast = (m) => !!(m && typeof m.type === 'string' && BCAST_RE.test(m.type));
 
 async function loadConfig() {
@@ -40,12 +53,19 @@ function b64(buf) {
 
 async function handle(m) {
   if (m.t === 'req') {
+    const type = String(m.msg?.type || '?'), t0 = Date.now();
+    let timer, reply;
     try {
-      const result = await chrome.runtime.sendMessage(m.msg);
-      send({ t: 'res', rid: m.rid, ok: true, result });
+      const deadline = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`no answer from the extension in ${REQ_DEADLINE_MS / 1000}s`)), REQ_DEADLINE_MS); });
+      const result = await Promise.race([chrome.runtime.sendMessage(m.msg), deadline]);
+      reply = { t: 'res', rid: m.rid, ok: true, result };
     } catch (e) {
-      send({ t: 'res', rid: m.rid, ok: false, error: String(e?.message || e) });
-    }
+      reply = { t: 'res', rid: m.rid, ok: false, error: String(e?.message || e) };
+      if (Date.now() - t0 >= REQ_DEADLINE_MS) logRemote('warn', 'remote_ui.req_hung', `${type}: ${reply.error}`, { type, ms: Date.now() - t0 });
+    } finally { clearTimeout(timer); }
+    const ms = Date.now() - t0;
+    if (!send(reply)) logRemote('warn', 'remote_ui.reply_dropped', `${type}: reply after ${ms} ms not delivered (relay socket not open)`, { type, ms });
+    else if (ms >= SLOW_REQ_MS && ms < REQ_DEADLINE_MS) logRemote('info', 'remote_ui.req_slow', `${type} answered in ${ms} ms`, { type, ms });
   } else if (m.t === 'asset') {
     try {
       const r = await fetch(chrome.runtime.getURL(String(m.path || '').replace(/^\//, '')));
