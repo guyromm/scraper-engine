@@ -90,9 +90,11 @@ check_backups() {
     # to its retry, and P2P staging files the dump picked up), so a file count read 21 vs 40 on a complete night.
     # Count RANGES.json tables when present; data files otherwise (pre-chain sets).
     ntab() { if [ -f "$1/RANGES.json" ]; then python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(len(d.get('ranges', d)))" "$1/RANGES.json" 2>/dev/null || echo 0
-             else ls "$1"/*.data.jsonl.zst 2>/dev/null | wc -l; fi; }
+             else ls "$1" 2>/dev/null | sed -n 's/\.r[0-9]*-[0-9]*\.data\.jsonl\.zst$//p' | sort -u | wc -l; fi; }
     tbls=$(ntab "$latest_ok")
-    best=$(for d in $(ls -d "$BACKUP_DIR"/20??-??-??/ 2>/dev/null | tail -14); do ntab "$d"; done | sort -rn | head -1)
+    # Only FINISHED sets (.OK) set the expectation: a set still being written has no RANGES.json yet, and a killed run's
+    # files sit next to its retry's, so counting it read 48 "tables" vs 31 real ones (2026-12-03).
+    best=$(for d in $(ls -d "$BACKUP_DIR"/20??-??-??/ 2>/dev/null | tail -14); do [ -e "$d/.OK" ] && ntab "$d"; done | sort -rn | head -1)
     [ -z "$best" ] && best=0
     if [ "${tbls:-0}" -lt "$(( best * 3 / 4 ))" ] 2>/dev/null; then
       problems="${problems}daily snapshot backup INCOMPLETE — newest OK set has only ${tbls} tables vs ${best} expected (a silent partial backup is not a usable restore point); "
