@@ -26,7 +26,7 @@ site <-> browser traffic --capture (manifest.match)--> r (raw responses, op-tagg
   snapshot table. You get, for free:
   - incremental ingest by `req_id`;
   - per-row producing-version stamps;
-  - P2P seeding (unless `localOnly`);
+  - P2P seeding (unless `"p2p": false`);
   - sync-push export;
   - re-derivation: fix the view and the next tick re-reads the captures. No re-visit is needed, and old captures
     can be re-parsed.
@@ -147,10 +147,11 @@ CREATE VIEW things AS
 - The manifest entry:
   ```json
   "snapshotMap": [{ "view": "things", "table": "things_snapshot", "conflict": "(thing_id, seen_at)",
-                    "observedAt": "seen_at", "localOnly": true }]
+                    "observedAt": "seen_at" }]
   ```
-  `localOnly: true` = never P2P-seeded. Use it for personal or account data (e.g. the user's own LinkedIn
-  connections), and for anything not meant to be shared between peers.
+  Add `"p2p": false` to keep a table off P2P (never seeded, served or routed; still dumped and backed up). Use it for
+  personal or account data, e.g. codes read from the account's own inbox. The older `localOnly` key found on many
+  manifests means nothing to the engine; do not rely on it.
 - Run a snapshot tick to verify the ingest:
   1. Send the offscreen document a `{type: 'snap:run'}` message (dev only), or wait for the next tick.
   2. The snapshot fills.
