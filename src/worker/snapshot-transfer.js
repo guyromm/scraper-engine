@@ -201,7 +201,10 @@ export async function refreshSnapshotTables(db) {
       // derive from it, so a new app needs NO engine changes (it exports its own key/observedAt
       // via the manifest). No column name is hardcoded anywhere downstream.
       const keyCols = parseConflictKeyCols(conflict, observedAt);
-      SNAPSHOT_TABLES[name] = { conflict, keyCols, observedAt };
+      // localOnly (docs/APP-AUTHORING.md): personal/account data (an inbox's claim codes, the user's own LinkedIn
+      // connections) that is never P2P-seeded. It stays in this registry so dumps and backups still cover it; only the
+      // P2P view (snapshotTablesForP2p, snap:tables) leaves it out.
+      SNAPSHOT_TABLES[name] = { conflict, keyCols, observedAt, localOnly: s.localOnly === true };
       // producedBySha = the app's installed_sha (CODE VERSION producing this table's rows), so the
       // snapshot catalog can advertise it to peers. null when unknown (older registry row).
       SNAPSHOT_TABLE_APP[name] = { app: rt.slug, prefix: pfx, producedBySha: rt.installedSha || null };
@@ -249,8 +252,12 @@ export function snapshotTablesByApp() {
 // Per-table identity for the P2P seed path: [{ name, keyCols, observedAt }]. The offscreen
 // virtual-torrent uses this (via setSnapshotTables) so its seed-dump SQL is key-agnostic —
 // the SAME manifest-derived identity the worker uses. One source of truth, both sides.
+// LOCAL-ONLY TABLES NEVER REACH P2P (2026-12-03). The manifest's `localOnly: true` was documented as "never P2P-seeded"
+// but nothing read it: the IG claim-code table and LinkedIn connections were seeded. The P2P side learns its tables only
+// from snap:tables (seed planner, seed-serve gate, data-room routing), so leaving them out there keeps them off P2P.
+export function isLocalOnlyTable(name) { return SNAPSHOT_TABLES[name]?.localOnly === true; }
 export function snapshotTablesKeyMeta() {
-  return Object.entries(SNAPSHOT_TABLES).map(([name, m]) => ({
+  return Object.entries(SNAPSHOT_TABLES).filter(([name]) => !isLocalOnlyTable(name)).map(([name, m]) => ({
     name, keyCols: m.keyCols || ['token'], observedAt: m.observedAt || 'seen_at', rule2: ingestsMissingSightings(name),
   }));
 }

@@ -40,7 +40,7 @@ import { extractOpName } from '../shared/op-name.js';
 import { zstdReady, zDecompress } from '../shared/zstd-codec.js';
 zstdReady().catch((err) => console.error('[sqlite-worker] zstd codec init failed', err));   // start loading at worker boot
 import { iterFrames } from '../shared/zstd-frames.js';
-import { snapshotDump, cancelSnapshotDump, snapshotDumpPreview, snapshotAnalyze, snapshotIngest, snapshotCatalog, seedCreate, seedDelete, seedRetire, seedList, seedGet, seedUpdateMeta, seedSetRange, seedHistogram, snapshotDumpHistogram, decompressFrames, ingestBatchBegin, ingestBatch, ingestBatchEnd, ingestBatchAbort, refreshSnapshotTables, snapshotTablesByApp, snapshotTablesKeyMeta } from './snapshot-transfer.js';
+import { snapshotDump, cancelSnapshotDump, snapshotDumpPreview, snapshotAnalyze, snapshotIngest, snapshotCatalog, seedCreate, seedDelete, seedRetire, seedList, seedGet, seedUpdateMeta, seedSetRange, seedHistogram, snapshotDumpHistogram, decompressFrames, ingestBatchBegin, ingestBatch, ingestBatchEnd, ingestBatchAbort, refreshSnapshotTables, snapshotTablesByApp, snapshotTablesKeyMeta, isLocalOnlyTable } from './snapshot-transfer.js';
 
 let db = null;
 
@@ -1714,10 +1714,13 @@ self.onmessage = async (e) => {
         // The manifest-derived snapshot table names (+ grouping by owning app). The
         // offscreen uses `tables` to know what to auto-seed; the engine Snapshots view
         // uses `byApp` to group tables/seeds per app. Refresh from manifests first.
-        const tables = await refreshSnapshotTables(db);
+        // localOnly tables are left out of all three: the offscreen's P2P paths read this, and a table they don't
+        // know is never seeded, served or routed (snapshotTablesKeyMeta, isLocalOnlyTable).
+        const tables = (await refreshSnapshotTables(db)).filter((t) => !isLocalOnlyTable(t));
+        const byApp = snapshotTablesByApp().map((a) => ({ ...a, tables: a.tables.filter((t) => !isLocalOnlyTable(t)) }));
         // keyMeta = per-table declared identity ({name,keyCols,observedAt}); the offscreen
         // seed path (virtual-torrent setSnapshotTables) uses it so seeding is key-agnostic.
-        result = { tables, byApp: snapshotTablesByApp(), keyMeta: snapshotTablesKeyMeta() };
+        result = { tables, byApp, keyMeta: snapshotTablesKeyMeta() };
         break;
       }
 
