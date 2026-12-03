@@ -1714,7 +1714,7 @@ self.onmessage = async (e) => {
         // The manifest-derived snapshot table names (+ grouping by owning app). The
         // offscreen uses `tables` to know what to auto-seed; the engine Snapshots view
         // uses `byApp` to group tables/seeds per app. Refresh from manifests first.
-        // localOnly tables are left out of all three: the offscreen's P2P paths read this, and a table they don't
+        // "p2p": false tables are left out of all three: the offscreen's P2P paths read this, and a table they don't
         // know is never seeded, served or routed (snapshotTablesKeyMeta, isLocalOnlyTable).
         const tables = (await refreshSnapshotTables(db)).filter((t) => !isLocalOnlyTable(t));
         const byApp = snapshotTablesByApp().map((a) => ({ ...a, tables: a.tables.filter((t) => !isLocalOnlyTable(t)) }));
