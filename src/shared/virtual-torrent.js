@@ -69,6 +69,7 @@ const _idsTrim = (row) => { if (row[RD_COL] == null) delete row[RD_COL]; return 
 
 const DUMP_BATCH = 5000;                       // max rows per seed batch
 const SEED_BATCH_BYTES = 2 * 1024 * 1024;      // target row-JSON bytes per batch (paced seed stream)
+const SEED_FIRST_DATA_BATCH = 5;                // first data batch, before any row size is known
 const SEED_BATCH_PAUSE_MS = 50;                // pause between batches so capture interleaves
 const FRAME_RAW_LIMIT = ZSTD_FRAME_RAW;   // 4 MB raw per zstd frame (was 32 MB of raw blocks, see zstd-frames.js)
 
@@ -203,8 +204,13 @@ async function* streamTableAsZstdJsonl(queryFn, table, timeRange, onProgress, op
   // THE FIRST DATA BATCH STARTS SMALL TOO (2026-11-20). It was a fixed 500 rows before any size was known, and fb_rgq rows
   // carry a whole group-feed response (~600-800 KB): its 500-row first batch was ~400 MB of rows, cloned out of the worker
   // and JSON-encoded here. dev-b's offscreen hit V8 OOM at 20:36:52Z cutting an 842-row fb_rgq delta while a 38 MB fb_rgq
-  // download was being ingested (capture down ~6 min). 50 rows is the floor the byte sizing already uses; it grows from there.
-  let batchSize = opts.flavor === 'ids' ? DUMP_BATCH : 50;
+  // download was being ingested (capture down ~6 min). It was cut to 50 rows then; see below for why that was still too many.
+  // NO 50-ROW FLOOR (2026-12-04). The 50-row floor still overshot on the widest rows: fb_marketplace_listing_details
+  // carries a ~3.8 MB detail response per row, so every batch was 50 rows = ~190 MB of rows, about 100x SEED_BATCH_BYTES.
+  // Cloned out of the worker, JSON-escaped and encoded here, that put ~1.3 GB in the worker heap and ~1.1 GB in the
+  // offscreen heap (heap-watch 09:32Z 12-04, spike profiles: W.onmessage + this generator). The first data batch is 5 rows and
+  // the byte sizing may go down to 1 row; narrow tables grow back to DUMP_BATCH after the first batch.
+  let batchSize = opts.flavor === 'ids' ? DUMP_BATCH : SEED_FIRST_DATA_BATCH;
   // STREAM PROFILE (2026-10-21, board #36/#499): where seed building spends its time, so on-demand serving can be
   // sized from measured numbers. Reported once at the end through opts.onStats (never throws).
   const st = { rows: 0, rawBytes: 0, zBytes: 0, batches: 0, queryMs: 0, encodeMs: 0, compressMs: 0, pauseMs: 0, t0: Date.now() };
@@ -252,7 +258,7 @@ async function* streamTableAsZstdJsonl(queryFn, table, timeRange, onProgress, op
       totalRows += result.rows.length; st.rows += result.rows.length; st.rawBytes += batchBytes;
       if (onProgress) onProgress(totalRows);
       const perRow = batchBytes / result.rows.length || 1;
-      batchSize = Math.max(50, Math.min(DUMP_BATCH, Math.floor(SEED_BATCH_BYTES / perRow)));
+      batchSize = Math.max(1, Math.min(DUMP_BATCH, Math.floor(SEED_BATCH_BYTES / perRow)));
       _t = _now(); await new Promise(r => setTimeout(r, SEED_BATCH_PAUSE_MS)); st.pauseMs += _now() - _t;
     }
     if (rawBytes > 0) yield emit(concatBuffers(rawChunks, rawBytes));
@@ -290,7 +296,7 @@ async function* streamTableAsZstdJsonl(queryFn, table, timeRange, onProgress, op
     // Next batch: aim for SEED_BATCH_BYTES of row JSON (clamped), then a short pause so the queued
     // capture/collector queries get the connection between batches.
     const perRow = batchBytes / result.rows.length || 1;
-    batchSize = Math.max(50, Math.min(DUMP_BATCH, Math.floor(SEED_BATCH_BYTES / perRow)));
+    batchSize = Math.max(1, Math.min(DUMP_BATCH, Math.floor(SEED_BATCH_BYTES / perRow)));
     await new Promise(r => setTimeout(r, SEED_BATCH_PAUSE_MS));
   }
 
