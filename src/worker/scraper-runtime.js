@@ -112,6 +112,9 @@ export function normalizeManifest(m) {
         // Longest silence (no diag mark) that is NORMAL for this collector. Apps that visit once an hour and sleep in
         // between (hulyo, lastminute) declare it so the SW's stale-collector check does not call them wedged.
         maxSilentMinutes: Number(c.maxSilentMinutes) > 0 ? Number(c.maxSilentMinutes) : null,
+        // Every host the app's pages live on (match.hosts globs -> bare hosts, '*://*.yad2.co.il/*' -> 'yad2.co.il'), so the
+        // SW counts a worker tab on ANY of them as on its own host, not only the baseUrl's (multi-site apps, 2026-12-04).
+        hosts: [...new Set(hosts.map((g) => String(g).replace(/^[a-z*]+:\/\//i, '').replace(/^\*\./, '').replace(/[/:].*$/, '')).filter((h) => h && !h.includes('*')))],
       };
     })(),
   };
