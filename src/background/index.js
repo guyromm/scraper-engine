@@ -1545,11 +1545,16 @@ async function recoverDeadWorkerTabs() {
   // app's host" if its URL host ends with the app's baseUrl host.
   const hostOf = (u) => { try { return new URL(u).host; } catch { return ''; } };
   const appHost = (a) => hostOf(a.baseUrl);
+  // AN APP MAY SPAN SEVERAL SITES (2026-12-04). Its own hosts are its baseUrl host plus every manifest match host
+  // (collection.hosts): the websites app walks levontin7, lessin, gagarin and tmu-na in one worker tab, and with the
+  // baseUrl host alone its tab on any other site counted as "off its own host" and was re-homed to the baseUrl
+  // mid-visit (the collector then read the wrong site's listing as the current one).
+  const onAppHost = (a, h) => !!h && [appHost(a), ...((a.hosts || []))].some(x => x && (h === x || h.endsWith('.' + x)));
   // Which app does a tracked worker tab belong to? Prefer its CURRENT on-host match; a fully
   // navigated-away/error tab loses that signal, so fall back to the marker in its URL hash.
   const appForTab = (url) => {
     const h = hostOf(url);
-    let byHost = allSelfDrive.find(a => h && (h === appHost(a) || h.endsWith('.' + appHost(a))));
+    let byHost = allSelfDrive.find(a => onAppHost(a, h));
     if (byHost) return byHost;
     try {
       const params = new URLSearchParams((new URL(url).hash || '').replace(/^#/, ''));
@@ -1573,11 +1578,7 @@ async function recoverDeadWorkerTabs() {
   try {
     const all = await chrome.tabs.query({});
     for (const a of apps) {
-      const h = appHost(a);
-      appHasLiveWorker[a.slug] = all.some(t => {
-        const th = hostOf(t.url || '');
-        return t.status !== 'loading' && th && (th === h || th.endsWith('.' + h));
-      });
+      appHasLiveWorker[a.slug] = all.some(t => t.status !== 'loading' && onAppHost(a, hostOf(t.url || '')));
     }
   } catch {}
   const appNeedingWorker = () => apps.find(a => !appHasLiveWorker[a.slug]) || (apps.length === 1 ? apps[0] : null);
@@ -1611,11 +1612,7 @@ async function recoverDeadWorkerTabs() {
       appHasLiveWorker[a.slug] = false;
       staleApps.add(a.slug);
       try {
-        const h = appHost(a);
-        const onHost = (await chrome.tabs.query({})).filter(t => {
-          const th = hostOf(t.url || '');
-          return th && (th === h || th.endsWith('.' + h));
-        });
+        const onHost = (await chrome.tabs.query({})).filter(t => onAppHost(a, hostOf(t.url || '')));
         for (const t of onHost) if (t?.id != null && !candidates.has(t.id)) candidates.set(t.id, null);
         console.warn(`[background] ${a.slug} collector silent ${Math.round(lastMs / 60000)}min — re-homing worker tab`);
       } catch {}
@@ -1663,8 +1660,7 @@ async function recoverDeadWorkerTabs() {
     }
     if (!owner) continue;                         // still can't attribute → leave it alone (don't hijack)
     if (paused.has(owner.slug)) continue;         // a paused (or unreadable) app's tab: not ours to re-home now
-    const host = appHost(owner);
-    const onOwnHost = (() => { const h = hostOf(url); return h && (h === host || h.endsWith('.' + host)); })();
+    const onOwnHost = onAppHost(owner, hostOf(url));
     // AN HTTP ERROR PAGE IS NOT A chrome-error:// PAGE (2026-07-29).
     // A 429/5xx is a SERVER response, so the tab keeps its real https URL and its own host — it looks
     // perfectly alive to both checks above and was never recovered. Worse, Chrome's error shell runs
