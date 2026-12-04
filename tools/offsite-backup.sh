@@ -138,22 +138,25 @@ while true; do
     rm -rf "$ptmp"
   done
   touch "$HB"
-  # 1. snapshot + config backups
-  if [ -d "$DIR/.backups" ]; then
+  # 1. snapshot + config backups: .backups/ -> backups/, and a side instance's own folder (.backups-tiktok/ ->
+  #    backups-tiktok/, WORKERS[backup-tiktok]) when this host runs one.
+  for bdir in .backups .backups-tiktok; do
+    [ -d "$DIR/$bdir" ] || continue
+    rdir="${bdir#.}"
     # Up to 3 copy+check passes: a long upload (the first one took ~22 h) overlaps the daily backup job, so files it
     # writes mid-run are "missing" at the first check (11-09: 48 new files + 3 logs). Only a difference that survives
     # a re-copy is a failure.
     r=""; for pass in 1 2 3; do
-      if out=$(hb_run rclone copy "$DIR/.backups" "$DEST/backups" --bwlimit "$BWLIMIT" --transfers 2 --retries 3 2>&1); then
-        r=$(hb_run md5_check "$DIR/.backups" "$DEST/backups"); [ "$r" = ok ] && break
+      if out=$(hb_run rclone copy "$DIR/$bdir" "$DEST/$rdir" --bwlimit "$BWLIMIT" --transfers 2 --retries 3 2>&1); then
+        r=$(hb_run md5_check "$DIR/$bdir" "$DEST/$rdir"); [ "$r" = ok ] && break
       else r="upload: $(echo "$out" | tail -1 | cut -c1-160)"; fi
     done
-    [ "$r" = ok ] || fail="$fail backups: $r;"
-  fi
-  touch "$HB"
+    [ "$r" = ok ] || fail="$fail $rdir: $r;"
+    touch "$HB"
+  done
   # 3. status line
   if [ -z "$fail" ]; then
-    bytes=$(du -sb "$DIR/.backups" 2>/dev/null | cut -f1)
+    bytes=$(du -sbc "$DIR/.backups" "$DIR/.backups-tiktok" 2>/dev/null | tail -1 | cut -f1)
     printf 'ok %s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$DEST" "${bytes:-0}" > "$STATUS_FILE"; chmod 644 "$STATUS_FILE"
     say "ok: .backups + git bundles + secrets${PG_DBS:+ + pg($PG_DBS)} verified on $DEST$sec_note"
   else

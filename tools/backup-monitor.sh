@@ -31,16 +31,12 @@ escalate() { bash "$DIR/tools/notify-agent.sh" "$*" >/dev/null 2>&1 || true; say
 q() { timeout 60 node "$DIR/tools/db.mjs" -tA "$1" 2>/dev/null | head -1 | tr -d '[:space:]'; }
 age_h() { echo $(( ( $(date +%s) - $(stat -c %Y "$1" 2>/dev/null || echo 0) ) / 3600 )); }
 
-say "started (interval ${INTERVAL}s)"
-while true; do
-  touch "$HB_DIR/backup-monitor"
-  P=(); bk_alive=0
-  dbup=$( [ "$(q "SELECT 1")" = "1" ] && echo 1 || echo 0 )   # DB-dependent checks only when it answers
-
-  # --- snapshots ---
-  if [ ! -f "$BACKUP_DIR/STATUS" ]; then P+=("snapshot backup: no STATUS file — daily backup has never completed")
+# Snapshot + config checks for one backup folder ($1), messages prefixed with $2.
+snapcheck() {
+  local BD="$1" LBL="$2" st sday stime ssize bk_alive rh last still sage newest n_new best c d running cfg
+  if [ ! -f "$BD/STATUS" ]; then P+=("${LBL}snapshot backup: no STATUS file — daily backup has never completed")
   else
-    read -r st sday stime ssize < "$BACKUP_DIR/STATUS" || true
+    read -r st sday stime ssize < "$BD/STATUS" || true
     # STATUS stays "RUNNING" for the whole multi-hour dump; it is a FAILURE only once no daily-backup.sh is alive
     # (a crashed run leaves RUNNING behind) or its output has stopped growing for $SNAP_STILL_MIN minutes.
     # PROGRESS, NOT AGE (2026-11-20): a daily incremental takes minutes but the weekly full dump grows with the
@@ -48,21 +44,21 @@ while true; do
     # that was writing every second. The newest mtime in the run's folder moves while the dump works and freezes when
     # it is stuck: a table's files land there when it finishes, and while one dumps (into OPFS first, 2.5 h for the
     # 8 GB one) backup-snapshots.mjs touches .progress each minute its staged bytes grew (2026-11-27).
-    bk_alive=$(pgrep -f 'tools/daily-backup.sh' >/dev/null && echo 1 || echo 0)
+    bk_alive=$(flock -n "$BD/.daily-backup.lock" true 2>/dev/null && echo 0 || echo 1)
     # Also when STATUS says FAIL: the daemon retries every 10 min, so a live run IS the retry under way.
     if [ "$st" != "OK" ] && [ "$bk_alive" = 1 ]; then
       rh=$(( ( $(date +%s) - $(date -d "$sday $stime" +%s 2>/dev/null || echo 0) ) / 3600 ))
-      last=$(find "$BACKUP_DIR/$sday" -maxdepth 1 -printf '%T@\n' 2>/dev/null | sort -n | tail -1)   # folder + its files
+      last=$(find "$BD/$sday" -maxdepth 1 -printf '%T@\n' 2>/dev/null | sort -n | tail -1)   # folder + its files
       last=${last%.*}; [ -n "$last" ] || last=$(date -d "$sday $stime" +%s 2>/dev/null || echo 0)   # no folder yet: run start
       still=$(( ( $(date +%s) - last ) / 60 ))
-      [ "$still" -ge "$SNAP_STILL_MIN" ] && P+=("snapshot backup HUNG: no output for ${still}m (running ${rh}h since $sday $stime)")
-    elif [ "$st" != "OK" ]; then P+=("snapshot backup LAST RUN FAILED ($(cat "$BACKUP_DIR/STATUS"))"); fi
+      [ "$still" -ge "$SNAP_STILL_MIN" ] && P+=("${LBL}snapshot backup HUNG: no output for ${still}m (running ${rh}h since $sday $stime)")
+    elif [ "$st" != "OK" ]; then P+=("${LBL}snapshot backup LAST RUN FAILED ($(cat "$BD/STATUS"))"); fi
     sage=$(( ( $(date +%s) - $(date -d "$sday $stime" +%s 2>/dev/null || echo 0) ) / 3600 ))
-    [ "$sage" -gt "$SNAP_MAX_H" ] && P+=("snapshot backup STALE: last OK ${sage}h ago ($sday $stime) — the daily backup is not running")
+    [ "$sage" -gt "$SNAP_MAX_H" ] && P+=("${LBL}snapshot backup STALE: last OK ${sage}h ago ($sday $stime) — the daily backup is not running")
   fi
-  newest=$(ls -d "$BACKUP_DIR"/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ 2>/dev/null | sort | tail -1)
+  newest=$(ls -d "$BD"/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ 2>/dev/null | sort | tail -1)
   # The in-progress run's folder has no config yet — judge the newest COMPLETED set instead.
-  [ "${bk_alive:-0}" = 1 ] && newest=$(ls -d "$BACKUP_DIR"/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ 2>/dev/null | sort | tail -2 | head -1)
+  [ "${bk_alive:-0}" = 1 ] && newest=$(ls -d "$BD"/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ 2>/dev/null | sort | tail -2 | head -1)
   if [ -n "$newest" ]; then
     # TABLES, NOT FILES (2026-10-19). An incremental-chain set writes files only for tables that GREW (a table
     # with no new rows is recorded in RANGES.json with rows=0 and no file), and a set can hold a killed run's
@@ -71,16 +67,28 @@ while true; do
     ntab() { if [ -f "$1/RANGES.json" ]; then python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(len(d.get('ranges', d)))" "$1/RANGES.json" 2>/dev/null || echo 0
              else ls "$1" | grep -c '\.data\.jsonl\.zst$'; fi; }
     n_new=$(ntab "$newest")
-    best=0; for d in $(ls -d "$BACKUP_DIR"/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ | sort | tail -6); do c=$(ntab "$d"); [ "$c" -gt "$best" ] && best=$c; done
-    running=$(pgrep -f backup-snapshots.mjs >/dev/null && echo 1 || echo 0)
+    best=0; for d in $(ls -d "$BD"/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ | sort | tail -6); do c=$(ntab "$d"); [ "$c" -gt "$best" ] && best=$c; done
+    running=$(pgrep -f "backup-snapshots.mjs $BD/" >/dev/null && echo 1 || echo 0)
     if [ "$running" = 0 ] && [ "$best" -gt 0 ] && [ $(( n_new * 100 / best )) -lt 80 ]; then
-      P+=("snapshot backup INCOMPLETE: $(basename "$newest") has $n_new tables vs $best in a recent set")
+      P+=("${LBL}snapshot backup INCOMPLETE: $(basename "$newest") has $n_new tables vs $best in a recent set")
     fi
     # --- config ---
     cfg="$newest/config-backup.json"
-    if [ ! -s "$cfg" ]; then P+=("config backup MISSING in $(basename "$newest")")
-    elif [ "$(age_h "$cfg")" -gt "$SNAP_MAX_H" ]; then P+=("config backup STALE ($(age_h "$cfg")h)"); fi
-  else P+=("snapshot backup: NO backup directories at all in $BACKUP_DIR"); fi
+    if [ ! -s "$cfg" ]; then P+=("${LBL}config backup MISSING in $(basename "$newest")")
+    elif [ "$(age_h "$cfg")" -gt "$SNAP_MAX_H" ]; then P+=("${LBL}config backup STALE ($(age_h "$cfg")h)"); fi
+  else P+=("${LBL}snapshot backup: NO backup directories at all in $BD"); fi
+}
+
+say "started (interval ${INTERVAL}s)"
+while true; do
+  touch "$HB_DIR/backup-monitor"
+  P=(); bk_alive=0
+  dbup=$( [ "$(q "SELECT 1")" = "1" ] && echo 1 || echo 0 )   # DB-dependent checks only when it answers
+
+  # --- snapshots + config, per backup folder: the main one, and a side instance's own (.backups-tiktok/,
+  # WORKERS[backup-tiktok]) when this host runs one. Liveness per folder: its daily-backup.sh holds that folder's lock.
+  snapcheck "$BACKUP_DIR" ""
+  { [ "${TIKTOK_INSTANCE:-0}" = 1 ] || [ -d "$DIR/.backups-tiktok" ]; } && snapcheck "$DIR/.backups-tiktok" "tiktok "
 
   # --- raw r ---
   # Local segments OR the newest one rbackup-offload moved off verified (.rbackup-newest-offloaded carries its mtime):
