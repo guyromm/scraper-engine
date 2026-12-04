@@ -149,6 +149,10 @@ CfT_TT_DIST="${CfT_TT_DIST:-$DIR/.tiktok-ext/dist}"   # must end in /dist: fix-d
 if [ "${TIKTOK_INSTANCE:-0}" = 1 ]; then
 WORKERS[chrome-tiktok]="bash -c 'if ps -eo args 2>/dev/null | grep \"chrome-linux64/chrome --user-data-dir=$CfT_TT_PROFILE \" | grep -vE \"bash -c| tee |grep |/tools/|enable-userscripts\" | grep -q .; then echo \"[chrome-tiktok] REFUSING: a Chrome is already alive on $CfT_TT_PROFILE\"; exit 1; fi; rm -f \"$CfT_TT_PROFILE/SingletonLock\" \"$CfT_TT_PROFILE/SingletonSocket\" \"$CfT_TT_PROFILE/SingletonCookie\" 2>/dev/null; bash \"$DIR/tools/chrome-tiktok-prep.sh\" \"$CfT_TT_PROFILE\" \"$CfT_TT_DIST\" || exit 1; ( for i in \$(seq 1 30); do sleep 2; curl -s --max-time 2 http://127.0.0.1:$CfT_TT_PORT/json/version >/dev/null 2>&1 && { CfT_PORT=$CfT_TT_PORT node \"$DIR/tools/enable-userscripts.mjs\" 2>&1 | sed \"s/^/[chrome-tiktok] /\"; break; }; done ) & mkdir -p \"$DIR/.chrome-logs\"; $CHROME_ENV CHROME_DEVEL_SANDBOX=/opt/google/chrome/chrome-sandbox $CfT --user-data-dir=$CfT_TT_PROFILE --scraper-engine-side-instance=tiktok --remote-debugging-port=$CfT_TT_PORT --remote-debugging-address=127.0.0.1 --remote-allow-origins=* --password-store=basic --disable-features=AsyncDns,DisableLoadExtensionCommandLineSwitch --no-first-run --no-default-browser-check --disable-default-apps --silent-debugger-extension-api --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding $CHROME_EXTRA_FLAGS --load-extension=$CfT_TT_DIST 2>&1 | tee -a \"$DIR/.chrome-logs/chrome-tiktok.log\"'"
 WORKERS[tiktok-monitor]="bash -c 'CDP_PORT=$CfT_TT_PORT bash \"$DIR/tools/tiktok-instance-monitor.sh\"'"
+# Its own DB gets its own daily snapshot + config backup (same daemon, own folder .backups-tiktok/, own lock, STATUS
+# and chain), an hour after the main run; daily-backup.sh waits while any snapshot dump runs, so the two never dump at
+# once. backup-monitor checks its STATUS, offsite-backup copies the folder off the host.
+WORKERS[backup-tiktok]="bash -c 'CfT_PORT=$CfT_TT_PORT BACKUP_DIR=\"$DIR/.backups-tiktok\" RUN_HOUR=5 RUN_HOUR_END=10 bash \"$DIR/tools/backup-daemon.sh\"'"
 WORKER_WINDOWS[chrome-tiktok]=chrome
 fi
 WORKERS[claude]='claude --dangerously-skip-permissions --continue'
@@ -198,7 +202,7 @@ WORKERS[export-monitor]="bash -c 'CfT_PORT=$CfT_PORT bash \"$DIR/tools/export-mo
 WORKERS[rev-watch]="bash -c 'CfT_PORT=$CfT_PORT node \"$DIR/tools/rev-watch.mjs\"'"
 # Backups are holy: every backup class (snapshots, config, r, app code, engine, disk) checked each 10 min;
 # escalates to the agent via notify-agent.sh while anything is missing/stale (2026-10-08).
-WORKERS[backup-monitor]="bash -c 'CfT_PORT=$CfT_PORT bash \"$DIR/tools/backup-monitor.sh\"'"
+WORKERS[backup-monitor]="bash -c 'CfT_PORT=$CfT_PORT TIKTOK_INSTANCE=${TIKTOK_INSTANCE:-0} bash \"$DIR/tools/backup-monitor.sh\"'"
 # Every feed must keep producing NEW items (yad2 streams, FB marketplace/posts, IG posts) (2026-10-08).
 WORKERS[feed-yield-monitor]="bash -c 'CfT_PORT=$CfT_PORT bash \"$DIR/tools/feed-yield-monitor.sh\"'"
 WORKERS[ui-error-monitor]="bash -c 'CfT_PORT=$CfT_PORT bash \"$DIR/tools/ui-error-monitor.sh\"'"
