@@ -33,7 +33,19 @@ age_h() { echo $(( ( $(date +%s) - $(stat -c %Y "$1" 2>/dev/null || echo 0) ) / 
 
 # Snapshot + config checks for one backup folder ($1), messages prefixed with $2.
 snapcheck() {
-  local BD="$1" LBL="$2" st sday stime ssize bk_alive rh last still sage newest n_new best c d running cfg
+  local BD="$1" LBL="$2" st sday stime ssize bk_alive rh last still sage newest n_new best c d running cfg first
+  # A FIRST run that is alive (holds the folder's lock) but has no STATUS yet is waiting for another dump to finish
+  # or is dumping: no completed set exists, so the only thing to judge is how long it has been at it.
+  if [ ! -f "$BD/STATUS" ] && [ -e "$BD/.daily-backup.lock" ] && ! flock -n "$BD/.daily-backup.lock" true 2>/dev/null; then
+    first=$(ls -d "$BD"/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ 2>/dev/null | sort | head -1)
+    [ -n "$first" ] && [ "$(age_h "$first")" -gt "$SNAP_MAX_H" ] && P+=("${LBL}snapshot backup: FIRST run still not done after $(age_h "$first")h")
+    return
+  elif [ ! -f "$BD/STATUS" ]; then
+    first=$(ls -d "$BD"/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ 2>/dev/null | sort | head -1)
+    if [ -z "$first" ]; then P+=("${LBL}snapshot backup: no STATUS file — daily backup has never completed (no run alive)")
+    else P+=("${LBL}snapshot backup: FIRST run ended without a STATUS ($(basename "$first"), no run alive)"); fi
+    return
+  fi
   if [ ! -f "$BD/STATUS" ]; then P+=("${LBL}snapshot backup: no STATUS file — daily backup has never completed")
   else
     read -r st sday stime ssize < "$BD/STATUS" || true
@@ -58,7 +70,11 @@ snapcheck() {
   fi
   newest=$(ls -d "$BD"/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ 2>/dev/null | sort | tail -1)
   # The in-progress run's folder has no config yet — judge the newest COMPLETED set instead.
-  [ "${bk_alive:-0}" = 1 ] && newest=$(ls -d "$BD"/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ 2>/dev/null | sort | tail -2 | head -1)
+  # (With only the in-progress folder there is no completed set to judge yet.)
+  if [ "${bk_alive:-0}" = 1 ]; then
+    [ "$(ls -d "$BD"/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ 2>/dev/null | wc -l)" -lt 2 ] && return
+    newest=$(ls -d "$BD"/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ 2>/dev/null | sort | tail -2 | head -1)
+  fi
   if [ -n "$newest" ]; then
     # TABLES, NOT FILES (2026-10-19). An incremental-chain set writes files only for tables that GREW (a table
     # with no new rows is recorded in RANGES.json with rows=0 and no file), and a set can hold a killed run's
