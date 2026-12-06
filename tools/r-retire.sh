@@ -28,7 +28,10 @@ is_ts() { [[ "$1" =~ ^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]\ [0-9][0-9]:[0-9][0-9]:
 cutoff_id() {
   local lo hi mid ts before at
   lo=$(q "SELECT MIN(id) FROM r"); hi=$(q "SELECT MAX(id) FROM r")
-  case "$lo$hi" in *[!0-9]*|'') echo ""; return;; esac
+  # Check EACH value (12-06): a "$lo$hi" test let an empty MIN(id) through when only that read timed out (the weekly
+  # quick_check held the DB), so the edge probes ran as "id < AND ..." and logged SQL syntax errors.
+  case "$lo" in *[!0-9]*|'') echo ""; return;; esac
+  case "$hi" in *[!0-9]*|'') echo ""; return;; esac
   while [ "$lo" -lt "$hi" ]; do
     mid=$(( (lo + hi) / 2 ))
     # NULL-ts rows are skipped (2026-11-05, agent-b #1576): the 10-30 restore left thousands of r rows without a ts
