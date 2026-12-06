@@ -243,12 +243,18 @@ async function* streamTableAsZstdJsonl(queryFn, table, timeRange, onProgress, op
     // returns the last rowid whose running total starts under SEED_BATCH_BYTES (always at least one row). octet_length()
     // reads only the record header, never the value or its overflow pages (measured: 1.8 GB of 300 KB rows, 0.01 s vs
     // 1.7 s for length()), so the probe costs a b-tree walk over at most DUMP_BATCH rows.
+    // ONLY ON TEXT AND BLOB VALUES (2026-12-06, board #7466). octet_length() of an INTEGER or REAL converts it to text, so
+    // SQLite loads the value, and a number stored after a big overflowed column means walking that column's whole overflow
+    // chain: on dev-b the probe over fb_marketplace_listing_details (~3.8 MB response per row, integer columns after it)
+    // held the connection 11.0 s at 12:32Z and 9.6 s at 13:03Z. typeof() reads only the header too, so numbers count as
+    // 8 bytes and NULLs as 0 (measured on 300 rows of 3.8 MB: 484 ms -> 1 ms, same byte total for the text).
     let lenExpr = null;
     if (opts.flavor !== 'ids') {
       try {
         const ti = await queryFn(`SELECT name FROM pragma_table_info($1)`, [table]);
         const names = (ti.rows || []).map((r) => r.name).filter(Boolean);
-        if (names.length) lenExpr = names.map((n) => `COALESCE(octet_length("${String(n).replace(/"/g, '""')}"), 0)`).join(' + ');
+        if (names.length) lenExpr = names.map((n) => { const q = `"${String(n).replace(/"/g, '""')}"`;
+          return `CASE WHEN typeof(${q}) IN ('text','blob') THEN octet_length(${q}) WHEN typeof(${q}) = 'null' THEN 0 ELSE 8 END`; }).join(' + ');
       } catch { lenExpr = null; }   // fall back to the previous-batch sizing below
     }
     while (true) {
