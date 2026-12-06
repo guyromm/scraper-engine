@@ -193,7 +193,7 @@ export function planTableRanges(p) {
   // A delta pair needs both flavors over the same [tHi+1..dHi]; deltaOf already holds lo == its own tail's hi + 1.
   let [dIds, dData] = pairOk ? [deltaOf.ids, deltaOf.data] : [undefined, undefined];
   const retireDelta = (why) => { for (const s of [deltaOf.ids, deltaOf.data]) if (s) actions.push({ op: 'retire', seedId: s.id, why }); };
-  const createTail = (from) => { if (maxRowid >= from) for (const fl of FLAVORS) actions.push({ op: 'create', flavor: fl, lo: from, hi: maxRowid, closed: false }); };
+  const createTail = (from, upTo = maxRowid) => { if (upTo >= from) for (const fl of FLAVORS) actions.push({ op: 'create', flavor: fl, lo: from, hi: upTo, closed: false }); };
 
   if (!pairOk) {
     for (const s of [tIds, tData]) if (s) actions.push({ op: 'retire', seedId: s.id, why: 'tail pair inconsistent' });
@@ -229,7 +229,17 @@ export function planTableRanges(p) {
     // R1: the tail re-cuts on its OWN growth — cost O(tail), never O(table). The delta's rows are in the new tail.
     actions.push({ op: 'retire', seedId: tIds.id, why: 'tail re-cut' }, { op: 'retire', seedId: tData.id, why: 'tail re-cut' });
     retireDelta('folded into the tail re-cut');
-    createTail(tailLo);
+    // FOLD ONLY WHAT THE DELTA ALREADY CARRIES (2026-12-06, board #7732, #20). The re-cut tail used to run to MAX(rowid),
+    // so rows written after the delta's last cut went straight into the whole-tail seed and were never in a small one. A
+    // peer that holds the rest of the tail then finds a few dozen rows missing in the new tail's ids and has to pull its
+    // whole data side for them (dev-b 12-04 04:57Z: 40 yad2 cars_results rows in a 1.23M-row, 208 MB tail; dev-a's ingest
+    // of them waited 694 min). With a delta pair the new tail now ends at the delta's hi, and the rows past it start the
+    // next delta in the same plan, so every new row is first offered in a small seed. That 12-04 delta counted as STALE
+    // (last cut 22:41Z, a quiet night, then 40 rows at 04:5x), so the delta's own age is not the test: only a pile-up of
+    // >= minRows past it, i.e. a delta that stopped re-cutting (failing builds), still folds everything in (R1b as before).
+    const foldHi = dPairOk && (deltaLive || maxRowid - hi(dData) < C.minRows) ? Math.min(maxRowid, hi(dData)) : maxRowid;
+    createTail(tailLo, foldHi);
+    if (foldHi < maxRowid) for (const fl of FLAVORS) actions.push({ op: 'create', flavor: fl, lo: foldHi + 1, hi: maxRowid, closed: false, delta: true });
     return { mode: 'chunked', actions, rangeRows: rr, notes };
   }
   if (tailDue) notes.push(`tail #${tData.id} re-cut deferred: a peer is downloading it`);
