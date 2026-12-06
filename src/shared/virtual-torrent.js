@@ -236,11 +236,37 @@ async function* streamTableAsZstdJsonl(queryFn, table, timeRange, onProgress, op
     // DB later instead of a seed being kept as a file copy.
     let frameLo = null, pinnedCols = null;
     const emit = (buf) => { const out = zc(buf); try { opts.onFrame?.({ ridLo: frameLo, ridHi: lastRid, cols: pinnedCols, bytes: out }); } catch {} frameLo = null; return out; };
+    // BYTE-BOUNDED DATA BATCHES (2026-12-06, board #7466). Sizing a batch from the PREVIOUS batch's average
+    // still overshot when row sizes change inside a table: fb_rgq on a peer at 07:42Z 12-06 got a 414-row batch (2 MB / ~5 KB
+    // of small rows) that then hit full group-feed rows (~600 KB each), ~250 MB, heap spike to 512 MB. So each data batch
+    // is now CUT BY BYTES before it is read: one probe sums octet_length() of every column over the next rowids and
+    // returns the last rowid whose running total starts under SEED_BATCH_BYTES (always at least one row). octet_length()
+    // reads only the record header, never the value or its overflow pages (measured: 1.8 GB of 300 KB rows, 0.01 s vs
+    // 1.7 s for length()), so the probe costs a b-tree walk over at most DUMP_BATCH rows.
+    let lenExpr = null;
+    if (opts.flavor !== 'ids') {
+      try {
+        const ti = await queryFn(`SELECT name FROM pragma_table_info($1)`, [table]);
+        const names = (ti.rows || []).map((r) => r.name).filter(Boolean);
+        if (names.length) lenExpr = names.map((n) => `COALESCE(octet_length("${String(n).replace(/"/g, '""')}"), 0)`).join(' + ');
+      } catch { lenExpr = null; }   // fall back to the previous-batch sizing below
+    }
     while (true) {
       let _t = _now();
+      let hiRid = opts.maxRowid, lim = batchSize;
+      if (lenExpr) {
+        const cut = await queryFn(
+          `SELECT MAX(rid) AS hi FROM (SELECT rid, b, SUM(b) OVER (ORDER BY rid ROWS UNBOUNDED PRECEDING) AS cum
+             FROM (SELECT rowid AS rid, ${lenExpr} AS b FROM "${table}" WHERE rowid > $1 AND rowid <= $2 ORDER BY rowid LIMIT ${DUMP_BATCH}))
+           WHERE cum - b < ${SEED_BATCH_BYTES}`,
+          [lastRid, opts.maxRowid]);
+        const hi = cut.rows?.[0]?.hi;
+        if (hi == null) { st.queryMs += _now() - _t; break; }
+        hiRid = hi; lim = DUMP_BATCH;
+      }
       const result = await queryFn(
-        `SELECT rowid AS "__rid", ${cols} FROM "${table}" WHERE rowid > $1 AND rowid <= $2 ORDER BY rowid LIMIT ${batchSize}`,
-        [lastRid, opts.maxRowid]);
+        `SELECT rowid AS "__rid", ${cols} FROM "${table}" WHERE rowid > $1 AND rowid <= $2 ORDER BY rowid LIMIT ${lim}`,
+        [lastRid, hiRid]);
       st.queryMs += _now() - _t; st.batches++;
       if (!result.rows || result.rows.length === 0) break;
       let batchBytes = 0;
