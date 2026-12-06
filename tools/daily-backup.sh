@@ -130,14 +130,17 @@ fi
   echo "tables (BACKED UP = a .data.jsonl.zst exists here; SKIPPED = not in any app's snapshotMap,"
   echo "        so the extension's snap:dump refuses it — its rows are NOT in this backup):"
   for T in $TABLES; do
-    N=$(CDP_PORT="$CDP_PORT" node "$DIR/tools/db.mjs" --json "SELECT COUNT(*) c FROM \"$T\"" 2>/dev/null \
+    # MAX(rowid), not COUNT(*): one b-tree lookup instead of a full scan on the single DB connection (12-06: COUNT(*)
+    # held it 7-8 s on each of the two big yad2 realestate snapshots, every night). Snapshots are append-only, so the
+    # highest rowid is the size a restore should reach; 0 = empty table.
+    N=$(CDP_PORT="$CDP_PORT" node "$DIR/tools/db.mjs" --json "SELECT COALESCE(MAX(rowid), 0) c FROM \"$T\"" 2>/dev/null \
         | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s)[0].c)}catch{console.log("?")}})')
     # Full dumps write <T>.data.jsonl.zst; incrementals <T>.r<from>-<to>.data.jsonl.zst. An incremental
     # with no new rows writes no file — RANGES.json then records it as rows 0 (NO NEW ROWS, not skipped).
     RNG=$(node -e 'try{const r=require(process.argv[1]).ranges[process.argv[2]];if(r)console.log((r.incremental?"incr ":"full ")+r.fromRowid+".."+r.toRowid+" ("+r.rows+" rows)")}catch{}' "$DEST/RANGES.json" "$T" 2>/dev/null)
     if compgen -G "$DEST/$T.*data.jsonl.zst" >/dev/null; then STATE="BACKED UP";
     elif echo "$RNG" | grep -q '(0 rows)'; then STATE="NO NEW ROWS"; elif [ "$N" = "0" ]; then STATE="EMPTY    "; else STATE="SKIPPED  "; fi
-    printf '  [%s] %-55s %s rows  %s\n' "$STATE" "$T" "$N" "$RNG"
+    printf '  [%s] %-55s max rowid %s  %s\n' "$STATE" "$T" "$N" "$RNG"
   done
 } > "$DEST/MANIFEST.txt" 2>/dev/null
 
