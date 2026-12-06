@@ -6,7 +6,9 @@
 # config backups (.backups/<date>/) sat only on the same disk as the OPFS DB, and the app repos' history existed
 # only in apps/*/.git, the DB's git store (also OPFS) and a trusted peer's copy. One disk loss took them all.
 #
-# What goes, every INTERVAL (default 6 h), copy only, never delete on either side:
+# What goes, every INTERVAL (default 6 h), copied and never deleted on this host. On the box the only deletion is 1b:
+# snapshot-backup day folders older than the last 2 FULL chains (the maintainer 12-06, #490/2). Nothing else is ever
+# deleted there: not r (rbackup-offload's segments are kept forever), not git bundles, secrets or pg dumps.
 #   1. .backups/  → <remote>/backups/       rclone copy + MD5 check (one-way). Hashes must really be compared:
 #                                             a size-only "match" is reported, not trusted (same rule as rbackup-offload).
 #   2. git history of the engine and every apps/<slug> repo, ALL refs → <remote>/git/<repo>/<repo>-<UTC stamp>.bundle,
@@ -71,6 +73,34 @@ DEST="$REMOTE/$ID"
 # and the pg dumps there. (11-23, the move to the own Storage Box sub-account: the state said "uploaded" for the app
 # repos whose refs had not changed, so their bundles were never written to the new remote.)
 STATE="$STATE/$(printf %s "$DEST" | sha1sum | cut -c1-12)"; mkdir -p "$STATE"
+
+# 1b. SNAPSHOT-BACKUP RETENTION ON THE BOX (the maintainer 12-06, #490/2: "yes, keep last 2 chains offsite"; board #7746).
+# The box keeps the same chains as local .backups (tools/daily-backup.sh retention 4): every day folder from the
+# SECOND-newest FULL on; older day folders go. Snapshots only grow, so the newest FULL holds every row the older ones had:
+# the removed folders are older copies of the same rows, never collected data that exists nowhere else (r is kept
+# forever, and is not touched here). Runs only for a folder set whose copy + MD5 check passed in THIS run, and only when
+# the newest FULL on the box is also in the local folder (so that check covered it). Each removal is logged with its
+# size to .monitor-heartbeats/offsite-retention.log. OFFSITE_PRUNE_DRYRUN=1 logs what it would remove and removes nothing.
+RETENTION_LOG="$DIR/.monitor-heartbeats/offsite-retention.log"
+prune_chains() {   # $1 local folder, $2 remote folder
+  local fulls keep newest d bytes
+  fulls=$(rclone lsf -R --files-only --include '/20??-??-??/.FULL' "$2" 2>/dev/null | cut -d/ -f1 | sort -u)
+  if [ "$(echo "$fulls" | grep -c .)" -lt 2 ]; then say "retention $2: fewer than 2 FULL chains on the box, nothing removed"; return; fi
+  keep=$(echo "$fulls" | tail -2 | head -1); newest=$(echo "$fulls" | tail -1)
+  if [ ! -d "$1/$newest" ]; then say "retention $2: newest FULL $newest is not in $1 (not verified this run), nothing removed"; return; fi
+  for d in $(rclone lsf --dirs-only "$2" 2>/dev/null | tr -d / | grep -E '^20[0-9]{2}-[0-9]{2}-[0-9]{2}$' | sort); do
+    [[ "$d" < "$keep" ]] || continue
+    bytes=$(rclone size --json "$2/$d" 2>/dev/null | sed -n 's/.*"bytes":\([0-9]*\).*/\1/p')
+    if [ -n "$OFFSITE_PRUNE_DRYRUN" ]; then
+      echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) DRY-RUN would remove $2/$d (${bytes:-?} bytes; kept from FULL $keep)" >> "$RETENTION_LOG"; continue
+    fi
+    if hb_run rclone purge "$2/$d" >/dev/null 2>&1; then
+      echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) removed $2/$d (${bytes:-?} bytes; kept from FULL $keep)" >> "$RETENTION_LOG"
+    else
+      echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) FAILED to remove $2/$d" >> "$RETENTION_LOG"; escalate "retention: rclone purge $2/$d failed"
+    fi
+  done
+}
 
 md5_check() {   # $1 local dir/file-root, $2 remote path; prints "ok" or a reason
   local rep chk
@@ -152,6 +182,7 @@ while true; do
       else r="upload: $(echo "$out" | tail -1 | cut -c1-160)"; fi
     done
     [ "$r" = ok ] || fail="$fail $rdir: $r;"
+    [ "$r" = ok ] && prune_chains "$DIR/$bdir" "$DEST/$rdir"
     touch "$HB"
   done
   # 3. status line
