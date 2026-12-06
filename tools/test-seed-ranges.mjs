@@ -411,5 +411,59 @@ ok(planTableRanges({ maxRowid: 10, nowMs: 0, activating: new Set([1]),
   ok(streamed < 4 * 1_040_000, `fold day: fewer rows streamed than 4 whole-tail re-cuts (${streamed.toLocaleString()})`);
 }
 
+// 12. FOLD ONLY WHAT THE DELTA CARRIES (2026-12-06, board #7732). dev-b 12-04: the delta was last cut at 22:41Z (a quiet
+// night), 40 rows came at 04:5x, the tail was 6 h old -> R1b re-cut the tail to MAX(rowid) and those 40 rows were only ever
+// in a 1.23M-row tail seed. Now the tail ends at the delta's hi and the 40 rows start the next delta in the same plan.
+{
+  const M = 60_000;
+  const tailLo = 877_515, tHi = 2_096_328, dHi = 2_108_369;
+  const st = makeState([
+    { id: 1, flavor: 'data', range_lo: 1, max_rowid: tailLo - 1, range_closed: 1, byte_size: 1.5e8, row_count: tailLo - 1 },
+    { id: 2, flavor: 'ids', range_lo: 1, max_rowid: tailLo - 1, range_closed: 1 },
+    { id: 3, flavor: 'data', range_lo: tailLo, max_rowid: tHi, range_closed: 0, created_ms: 0, byte_size: 2e8, row_count: tHi - tailLo + 1 },
+    { id: 4, flavor: 'ids', range_lo: tailLo, max_rowid: tHi, range_closed: 0, created_ms: 0 },
+    { id: 5, flavor: 'data', range_lo: tHi + 1, max_rowid: dHi, range_closed: 0, created_ms: 4 * H },
+    { id: 6, flavor: 'ids', range_lo: tHi + 1, max_rowid: dHi, range_closed: 0, created_ms: 4 * H },
+  ]);
+  const now = 4 * H + 6 * H + 16 * M;   // delta 6 h 16 min old: stale by age
+  let r = planTableRanges({ maxRowid: dHi + 40, rangeRows: 2_000_000, nowMs: now, live: live(st) });
+  const tails = r.actions.filter((a) => a.op === 'create' && !a.delta && a.lo === tailLo);
+  const dls = r.actions.filter((a) => a.op === 'create' && a.delta);
+  ok(tails.length === 2 && tails.every((a) => a.hi === dHi), 'fold 12-04: the re-cut tail ends at the delta\'s hi, not MAX(rowid)');
+  ok(dls.length === 2 && dls.every((a) => a.lo === dHi + 1 && a.hi === dHi + 40), 'fold 12-04: the 40 new rows start the next delta at once');
+  apply(st, r.actions, now); checkInvariants(st, dHi + 40, 'fold-12-04');
+  // a delta that stopped re-cutting (failing builds): >= minRows piled up past it -> the old fold-everything (R1b) stays
+  const st2 = makeState(st.seeds.filter(() => false).concat([
+    { id: 1, flavor: 'data', range_lo: 1, max_rowid: tailLo - 1, range_closed: 1, byte_size: 1.5e8, row_count: tailLo - 1 },
+    { id: 2, flavor: 'ids', range_lo: 1, max_rowid: tailLo - 1, range_closed: 1 },
+    { id: 3, flavor: 'data', range_lo: tailLo, max_rowid: tHi, range_closed: 0, created_ms: 0, byte_size: 2e8, row_count: tHi - tailLo + 1 },
+    { id: 4, flavor: 'ids', range_lo: tailLo, max_rowid: tHi, range_closed: 0, created_ms: 0 },
+    { id: 5, flavor: 'data', range_lo: tHi + 1, max_rowid: dHi, range_closed: 0, created_ms: 0 },
+    { id: 6, flavor: 'ids', range_lo: tHi + 1, max_rowid: dHi, range_closed: 0, created_ms: 0 },
+  ]));
+  r = planTableRanges({ maxRowid: dHi + 5_000, rangeRows: 2_000_000, nowMs: 7 * H, live: live(st2) });
+  ok(r.actions.filter((a) => a.op === 'create' && !a.delta && a.lo === tailLo && a.hi === dHi + 5_000).length === 2
+     && !r.actions.some((a) => a.op === 'create' && a.delta), 'fold: a stuck delta with 5k rows piled past it still folds everything (R1b)');
+  // a slow day (a few rows an hour, quiet nights): no tail re-cut ever carries a row no small seed offered first
+  const st3 = makeState([
+    { id: 1, flavor: 'data', range_lo: 1, max_rowid: tailLo - 1, range_closed: 1, byte_size: 1.5e8, row_count: tailLo - 1 },
+    { id: 2, flavor: 'ids', range_lo: 1, max_rowid: tailLo - 1, range_closed: 1 },
+    { id: 3, flavor: 'data', range_lo: tailLo, max_rowid: tHi, range_closed: 0, created_ms: 0, byte_size: 2e8, row_count: tHi - tailLo + 1 },
+    { id: 4, flavor: 'ids', range_lo: tailLo, max_rowid: tHi, range_closed: 0, created_ms: 0 },
+  ]);
+  let mx = tHi + 12_000, offered = tHi, bad = 0, cuts = 0;
+  for (let t = 5 * M; t <= 48 * H; t += 5 * M) {
+    const hour = (t / H) % 24;
+    if (hour < 22 && hour >= 5) mx += 40; else if (Math.round(t / M) % 360 === 0) mx += 40;   // a burst once in the quiet night
+    r = planTableRanges({ maxRowid: mx, rangeRows: 2_000_000, nowMs: t, live: live(st3) });
+    for (const a of r.actions) if (a.op === 'create' && a.flavor === 'data') {
+      if (a.delta) offered = Math.max(offered, a.hi);
+      else { cuts++; if (a.hi > offered) bad++; }
+    }
+    apply(st3, r.actions, t); checkInvariants(st3, mx, `slow-day@${t / M}m`);
+  }
+  ok(cuts >= 1 && bad === 0, `slow 2 days: ${cuts} tail re-cut(s), none carrying rows no delta offered first (bad ${bad})`);
+}
+
 console.log(`${fails ? 'FAILED' : 'ok'}: ${passes} passed, ${fails} failed`);
 process.exit(fails ? 1 : 0);
