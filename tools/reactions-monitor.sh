@@ -171,7 +171,7 @@ SELECT (SELECT COUNT(*) FROM fb WHERE f>=datetime('now','-${WINDOW_MIN} minutes'
                                       AND COALESCE((SELECT value FROM _meta WHERE key='fb_autocollect'),'1')<>'0' THEN 1 ELSE 0 END
                            FROM scraper WHERE id='facebook'),0)) AS w,
        (SELECT COALESCE((SELECT CASE WHEN enabled=1 AND COALESCE(user_disabled,0)=0
-                                      AND COALESCE((SELECT value FROM _meta WHERE key='ig_autocollect'),'1')<>'0' AND COALESCE((SELECT value FROM _meta WHERE key='ig_inbox_only'),'0')<>'1' THEN 1 ELSE 0 END
+                                      AND COALESCE((SELECT value FROM _meta WHERE key='ig_autocollect'),'1')<>'0' THEN 1 ELSE 0 END
                            FROM scraper WHERE id='instagram'),0)) AS x,
        -- FB REACTION WORK AVAILABLE (2026-09-10). FB=0 reactors is NOT an outage when there is simply
        -- NO WORTH-COLLECTING reaction job to run: the collector's yield-ROI claim declines any post
@@ -327,7 +327,7 @@ while true; do
       # would blank the whole line. COALESCE(<subquery>, default) turns a no-row result into the default.
       LITE=$(timeout 40 node "$DIR/tools/db.mjs" -tA "
         SELECT
-          COALESCE((SELECT CASE WHEN enabled=1 AND COALESCE(user_disabled,0)=0 AND COALESCE((SELECT value FROM _meta WHERE key='ig_autocollect'),'1')<>'0' AND COALESCE((SELECT value FROM _meta WHERE key='ig_inbox_only'),'0')<>'1' THEN 1 ELSE 0 END FROM scraper WHERE id='instagram'),0)
+          COALESCE((SELECT CASE WHEN enabled=1 AND COALESCE(user_disabled,0)=0 AND COALESCE((SELECT value FROM _meta WHERE key='ig_autocollect'),'1')<>'0' THEN 1 ELSE 0 END FROM scraper WHERE id='instagram'),0)
           ||'|'||
           COALESCE((SELECT ROUND((CAST(value AS INTEGER)-strftime('%s','now')*1000)/60000.0,1) FROM _meta WHERE key='ig_throttled_until_ms'),0)
           ||'|'||
