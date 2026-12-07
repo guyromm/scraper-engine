@@ -132,9 +132,8 @@ while true; do
   # carry negative req_ids, so 'req_id > MAX(r.id) - N' is exactly our own recent captures. INDEXED BY:
   # left alone the planner scanned the whole (post_pk, seen_at) index for the DISTINCT (5.9 s); the req_id
   # range + post_pk NOT EXISTS (a uidx range seek) is 0.6 s.
-  # INBOX-ONLY (2026-12-06, #355/6): an account that only reads claim codes (ig_inbox_only=1) collects no posts either.
-  if [ "$(q "SELECT CASE WHEN COALESCE((SELECT value FROM _meta WHERE key='ig_autocollect'),'1')='0' THEN 'off' WHEN COALESCE((SELECT value FROM _meta WHERE key='ig_inbox_only'),'0')='1' THEN 'inbox' ELSE 'on' END")" != "on" ]; then
-    say "ig posts: ig_autocollect=0 or ig_inbox_only=1 (no post collection) — yield not expected"
+  if [ "$(q "SELECT COALESCE((SELECT value FROM _meta WHERE key='ig_autocollect'),'1')")" = "0" ]; then
+    say "ig posts: ig_autocollect=0 (autocollection paused) — yield not expected"
   else
   # By SEEN_AT INDEX, own captures only (2026-12-03): the req_id tail (IG_TAIL_CAPS=400000 local capture ids) had grown
   # to ~10 days of captures at today's rate, ~482k rows for a 24 h question: 12-18 s every 15 min (slow_op_log), timing
