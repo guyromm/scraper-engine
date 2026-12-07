@@ -20,7 +20,6 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BACKUP_DIR="${BACKUP_DIR:-$DIR/.backups}"
 RDIR="$BACKUP_DIR/r"
 WM="$RDIR/watermark"
-KEEP_DAYS="${KEEP_R_DAYS:-30}"
 mkdir -p "$RDIR"
 say() { echo "[$(date +%H:%M:%S)] r-backup: $*"; }
 
@@ -75,10 +74,8 @@ else
   say "DUMP FAILED"; RC=1
 fi
 
-# Retention: keep the last $KEEP_DAYS of daily r dumps (never delete the watermark).
-ls -1t "$RDIR"/20??-??-??-*.ndjson.zst 2>/dev/null | tail -n +$((KEEP_DAYS + 1)) | while read -r old; do
-  say "retention: removing $(basename "$old")"; rm -f "$old"
-done
+# NO RETENTION: raw r dumps are kept forever (CLAUDE.md "r BACKUPS ARE NEVER DELETED OR PRUNED"; the maintainer #490/2).
+# Disk pressure is solved by moving them off this disk, never by deleting them.
 
 say "done"
 exit "${RC:-0}"
