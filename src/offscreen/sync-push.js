@@ -282,7 +282,8 @@ async function login(remote) {
     throw new Error(msg);
   }
   let token = null;
-  try { const j = JSON.parse(text); token = j.token || j.jwt || (typeof j === 'string' ? j : null); }
+  // access_token: OAuth-style token endpoints, e.g. auth's machine logins (doc:auth-integration 1c, 12-07).
+  try { const j = JSON.parse(text); token = j.token || j.jwt || j.access_token || (typeof j === 'string' ? j : null); }
   catch { token = text.trim().replace(/^"|"$/g, ''); }   // scalar text response
   if (!token) throw new Error('login: no token in response');
   const claims = decodeJwt(token);
