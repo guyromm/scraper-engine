@@ -59,15 +59,19 @@ SNAP_MAX_MIN="${SNAP_MAX_MIN:-45}"
 # CANDIDATES REACH BACK TO THE EARLIER OF MIDNIGHT AND THE WIDEST WINDOW (2026-10-08). Bounded to
 # date('now') alone, the set was EMPTY just after 00:00 UTC, so every hourly "new" count read 0 and
 # LOW-YIELD fired at 00:01 while 94 reaction + 5 liker captures had landed in the last 20 min.
+# ONLY THE LAST 60 MIN (2026-12-08, #65): both counts below are 'first seen in the last 60 min', and a pair first seen in
+# that hour has a row from that hour, so candidates from the last 60 min give the same answer. The midnight reach-back
+# (kept in reactions-monitor/collection-alarm, which also count 'new today') made this query grow all day: 10.8 s at
+# 16:28Z 12-08 once IG likers were back, holding the single DB connection every 10 min.
 SQL="WITH fb_cand AS (SELECT DISTINCT feedback_target_id AS ft, id AS rid
                         FROM fb_reactions_snapshot INDEXED BY fb_reactions_snapshot_page_hist_idx
-                       WHERE seen_at >= MIN(date('now'), datetime('now','-60 minutes')) AND id IS NOT NULL),
+                       WHERE seen_at >= datetime('now','-60 minutes') AND id IS NOT NULL),
      firsts AS (SELECT c.ft||'|'||c.rid AS k,
                        (SELECT MIN(s.seen_at) FROM fb_reactions_snapshot s
                          WHERE s.feedback_target_id = c.ft AND s.id = c.rid) AS f
                   FROM fb_cand c),
      ig_cand AS (SELECT DISTINCT shortcode AS sc, liker_pk AS lp
-                   FROM ig_post_likers_snapshot INDEXED BY ig_post_likers_snapshot_seen_idx WHERE seen_at >= MIN(date('now'), datetime('now','-60 minutes'))),
+                   FROM ig_post_likers_snapshot INDEXED BY ig_post_likers_snapshot_seen_idx WHERE seen_at >= datetime('now','-60 minutes')),
      ig_likers_new AS (SELECT c.sc||'|'||c.lp AS k,
                               (SELECT MIN(s.seen_at) FROM ig_post_likers_snapshot s
                                 WHERE s.shortcode = c.sc AND s.liker_pk = c.lp) AS f
