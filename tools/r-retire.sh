@@ -65,6 +65,13 @@ retire_pass() {
   end=$cut; [ "$cov" -lt "$end" ] && { escalate "backup coverage ends at id $cov, below the ${DAYS}-day cutoff $cut: retiring only up to $cov; check the r backup"; end=$((cov + 1)); }
   lo=$(q "SELECT MIN(id) FROM r")
   [ "$lo" -ge "$end" ] && { say "nothing older than ${DAYS} days (min id $lo, cutoff $cut)"; return; }
+  # RESTORE TEST GATE (the maintainer 12-07, #7859; board #8287): delete only after this pass's own range restores from the box
+  # (tools/r-restore-verify.sh: every segment restores, record counts match, restore = live count, 20 spot checks).
+  # A failed gate deletes nothing, alerts, and counts as the day's pass (no hourly 800 MB re-download loop).
+  if ! bash "$DIR/tools/r-restore-verify.sh" "$lo" "$end" >/dev/null 2>&1; then
+    escalate "restore test FAILED for r ids [$lo, $end): nothing deleted today (see .monitor-heartbeats/r-restore-verify.log)"
+    date +%s > "$DIR/.r-retire-last"; return 1
+  fi
   say "retiring r ids [$lo, $end) — older than ${DAYS} days (ts < $WANT, cutoff id $cut), backups verified to $cov"
   while [ "$lo" -lt "$end" ]; do
     hi=$((lo + STEP)); [ "$hi" -gt "$end" ] && hi=$end
