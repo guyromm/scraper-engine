@@ -34,9 +34,12 @@
 #   QC_SLOT=weekly|extra  'extra' = the second night slot: checks only the tables listed in .db-quick-check/deferred.txt
 #                    (typically with a longer QC_CAP_S), and removes each one that finishes. A table capped there too is
 #                    reported as NOT checked.
+#   QC_TABLE_CAPS="t1=S1,t2=S2"  PER-TABLE OVERRIDE of QC_CAP_S (#188/2, guy's (a) on 12-09: the yad2 recommendations
+#                    table did not finish in 30 min, so it alone gets 60 min in the extra slot). Unlisted tables keep QC_CAP_S.
 QC_MODE="${QC_MODE:-tables}"; [[ "$QC_MODE" =~ ^(tables|whole)$ ]] || { echo "bad QC_MODE" >&2; exit 2; }
 QC_IGNORE="${QC_IGNORE:-__corrupt\$}"; QC_NOTIFY="${QC_NOTIFY:-always}"; QC_TASK="${QC_TASK:-#188}"
 QC_CAP_S="${QC_CAP_S:-600}"; [[ "$QC_CAP_S" =~ ^[0-9]+$ ]] || { echo "bad QC_CAP_S" >&2; exit 2; }
+QC_TABLE_CAPS="${QC_TABLE_CAPS:-}"; [[ "$QC_TABLE_CAPS" =~ ^([A-Za-z0-9_]+=[0-9]+(,[A-Za-z0-9_]+=[0-9]+)*)?$ ]] || { echo "bad QC_TABLE_CAPS" >&2; exit 2; }
 QC_SLOT="${QC_SLOT:-weekly}"; [[ "$QC_SLOT" =~ ^(weekly|extra)$ ]] || { echo "bad QC_SLOT" >&2; exit 2; }
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )/.." && pwd )"; cd "$DIR" || exit 1
 # cron's PATH finds /usr/bin/node (v18, no global WebSocket → db.mjs fails in 1 s; the 11-11 00:00Z run died so).
@@ -65,16 +68,20 @@ newest() { q "SELECT MAX(ts) AS t FROM r WHERE id > (SELECT MAX(id)-50 FROM r)" 
 # the row to THIS run, so an older result is never mistaken for ours.
 RUN="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 meta() { q "SELECT value FROM _meta WHERE key = 'db_quick_check'" | sed -n 's/.*"value": "\(.*\)".*/\1/p' | sed 's/\\"/"/g'; }
-over_cap() { [ "$QC_CAP_S" -gt 0 ] && [ $(( $(date -u +%s) - $1 )) -ge "$QC_CAP_S" ]; }
+# cap_for TABLE: its QC_TABLE_CAPS entry, else QC_CAP_S. CAP holds the current target's cap (set in check_one).
+cap_for() { local c; c=$(echo ",$QC_TABLE_CAPS," | grep -o ",$1=[0-9]*," | sed "s/.*=//; s/,//"); echo "${c:-$QC_CAP_S}"; }
+CAP="$QC_CAP_S"
+over_cap() { [ "$CAP" -gt 0 ] && [ $(( $(date -u +%s) - $1 )) -ge "$CAP" ]; }
 do_cap() {
-  echo "cap $(date -u +%FT%TZ) [$1]: still running after ${QC_CAP_S}s: restarting Chrome to stop it"
+  echo "cap $(date -u +%FT%TZ) [$1]: still running after ${CAP}s: restarting Chrome to stop it"
   if restart_chrome; then echo "cap: DB back $(date -u +%FT%TZ)"; else echo "cap: DB NOT back 5 min after the restart"; fi
   defer_add "$1"
-  echo "result: {\"target\":\"$1\",\"state\":\"capped\",\"after_s\":$QC_CAP_S}"
+  echo "result: {\"target\":\"$1\",\"state\":\"capped\",\"after_s\":$CAP}"
 }
 # check_one TARGET: one quick_check statement for TARGET ('*' = whole DB, else a table name); prints its "result:" line.
 check_one() {
   local tgt="$1" src="pragma_quick_check" reply res="" i m
+  CAP=$(cap_for "$tgt")
   [ "$tgt" != '*' ] && src="pragma_quick_check('$tgt')"
   q "INSERT OR REPLACE INTO _meta(key, value) VALUES ('db_quick_check', json_object('run', '$RUN', 'state', 'running', 'target', '$tgt', 'started', strftime('%Y-%m-%dT%H:%M:%SZ','now')))" >/dev/null
   local ts=$(date -u +%s) rf="$OUT/.reply-$RUN"
@@ -127,7 +134,7 @@ check_one() {
     skipped=$(q "SELECT name FROM sqlite_master WHERE type = 'table' AND rootpage > 0 ORDER BY name" \
       | sed -n 's/.*"name": "\(.*\)".*/\1/p' | grep -E "$QC_IGNORE" | tr '\n' ' ')
   fi
-  echo "start $(date -u +%FT%TZ) run=$RUN slot=$QC_SLOT cap_s=$QC_CAP_S mode=${TBL:+table:}${TBL:-$QC_MODE} targets=$(echo $targets | wc -w) skipped=[${skipped:-}] newest_r_before=$before"
+  echo "start $(date -u +%FT%TZ) run=$RUN slot=$QC_SLOT cap_s=$QC_CAP_S table_caps=[${QC_TABLE_CAPS}] mode=${TBL:+table:}${TBL:-$QC_MODE} targets=$(echo $targets | wc -w) skipped=[${skipped:-}] newest_r_before=$before"
   [ -z "$targets" ] && [ "$QC_SLOT" = weekly ] && echo "result: NONE: no tables to check (sqlite_master read failed?)"
   [ -z "$targets" ] && [ "$QC_SLOT" = extra ] && echo "extra slot: nothing deferred"
   for t in $targets; do
