@@ -316,6 +316,7 @@ async function pushRemote(remote, drainHard = false) {
   const batch = Math.max(1, Math.min(Number(remote.batch_size) || 500, 2000));
   let auth = await ensureToken(remote, state);
   let totalPushed = 0;
+  let keylessRun = 0;   // rows skipped as keyless in this run; > 0 sets last_error at the end (see below)
   // Identity (conflict) tuple for local de-dup: the snapshot's own UNIQUE index minus observedAt.
   const keyCols = await keyColsFor(remote.snapshot_table);
   let collapsedTotal = 0;   // rows dropped locally as remote-duplicates (diagnostic)
@@ -645,6 +646,7 @@ async function pushRemote(remote, drainHard = false) {
     const keyless = keyCols && keyCols.length ? rows.filter((r) => keyCols.some((c) => r[c] == null || r[c] === '')) : [];
     const toSend = keyless.length ? rows.filter((r) => !keyless.includes(r)) : rows;
     if (keyless.length) {
+      keylessRun += keyless.length;
       console.warn(`[sync-push] ${remote.name}: skipped ${keyless.length} row(s) with a NULL key (${keyCols.join(', ')})`);
       dbLog('warn', `${remote.name} (#${remote.id}): skipped ${keyless.length} row(s) with a NULL key (${keyCols.join(', ')})`);
     }
@@ -704,6 +706,17 @@ async function pushRemote(remote, drainHard = false) {
     if (!fullBatch && !windowDone) break;        // caught up (the DB returned fewer than a full batch)
   }
   if (lateSent) console.log(`[sync-push] ${remote.name}: late-arrival sweep sent ${lateSent} row(s); cursor at rowid ${lateCursor} of ${lateMax}`);
+  // A SKIPPED ROW IS AN ERROR, NOT 'OK' (2026-12-09, #355/15, board #9074). Keyless rows are still skipped (a NULL key
+  // can't be deduped or linked at the receiver) and the watermark still moves past them, but every good batch clears
+  // last_error, so a remote that skipped every row (websites 12-09 23:41Z: perf = '') looked healthy while sending
+  // nothing. The run's total now lands in last_error after the last batch (the export monitor alarms on last_error)
+  // and as an error line in the log; the next run that skips nothing clears it.
+  if (keylessRun > 0) {
+    const msg = `skipped ${keylessRun} keyless row(s) this run: key (${(keyCols || []).join(', ')}) had a NULL or empty column; they were NOT sent`;
+    try { await setState(remote.id, { last_error: msg }); } catch {}
+    dbLog('error', `${remote.name} (#${remote.id}): ${msg}`);
+    return { pushed: totalPushed, keyless: keylessRun, error: true };
+  }
   return { pushed: totalPushed };
 }
 
