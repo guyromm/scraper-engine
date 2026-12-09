@@ -33,6 +33,18 @@ const ids = (r) => r.candidates.map((c) => c.seed.id);
   eq('unlocked data before pending ids', ids(run({ peers: more, pairAnalysis })), [2, 5]);
 }
 
+// 1b. a re-cut data range (new infohash) whose ids pair is done but not analysed re-opens that ids range; nothing-new does not
+{
+  const peers = [{ peerId: 'A', rangeSeeds: [R(1, 'ids', 1, 100, 'i1', 'd2'), R(2, 'data', 1, 100, 'd2', 'i1')] }];
+  const rangeDone = new Map([['i1', { verdict: 'ingested' }], ['d1', { verdict: 'ingested' }]]);
+  eq('re-cut data: done ids pair pulled again', ids(run({ peers, rangeDone })), [1]);
+  eq('re-cut data: once analysed, data goes', ids(run({ peers, rangeDone, pairAnalysis: new Map([['i1', { diff: 9 }]]) })), [2]);
+  const nn = new Map([['i1', { verdict: 'nothing-new' }]]);
+  eq('re-cut data: nothing-new pair stays closed', ids(run({ peers, rangeDone: nn, pairSettledNothingNew: (ih) => nn.get(ih)?.verdict === 'nothing-new' })), []);
+  const both = new Map([['i1', { verdict: 'ingested' }], ['d2', { verdict: 'ingested' }]]);
+  eq('data done too: ids stays closed', ids(run({ peers, rangeDone: both })), []);
+}
+
 // 1a. a data range whose ids pair has a final 'nothing-new' verdict is not pulled and not reported as waiting
 {
   const peers = [{ peerId: 'A', rangeSeeds: [R(1, 'ids', 1, 100, 'i1', 'd1'), R(2, 'data', 1, 100, 'd1', 'i1')] }];

@@ -65,11 +65,21 @@ export function selectRangeDownloads({ peers, rangeDone, pairAnalysis, inFlightT
   // A range that needs nothing (done, analysed ids, a data pair with nothing to pull) is not a skip and is not reported.
   const skipped = [];
   const skip = (peerId, s, reason) => skipped.push({ peerId, seed: s, reason });
+  // A RE-CUT DATA RANGE RE-OPENS ITS DONE IDS PAIR (2026-12-09, #393/3). A seeder re-cuts a short data file under a new
+  // infohash, but the ids file of the same rowid range is byte-identical, so it keeps its infohash, which is already done
+  // here ('ingested' / 'short'). Its analysis lives only in memory, so after a restart the new data range waited forever
+  // as 'ids-pair-unanalysed' (a dev instance 12-09: [37757676..39975804] of yad2 real estate, 270+ min). Such an ids range is
+  // pulled again to be analysed; its data pair follows. A pair settled as 'nothing-new' stays closed (handled below).
+  const reopenIds = new Set();
+  for (const { s } of all) {
+    if (s?.flavor === 'data' && s.pairInfohash && !isDone(s.infohash) && isDone(s.pairInfohash)
+        && !pairAnalysis.has(s.pairInfohash) && !pairSettledNothingNew(s.pairInfohash)) reopenIds.add(s.pairInfohash);
+  }
   for (const { peerId, s } of all) {
     if (!s || !s.table || !s.flavor) continue;
     const cfgT = tableCfg(s.table);
     if (!cfgT?.enabled || !(cfgT.flavors || []).includes(s.flavor)) { skip(peerId, s, 'table-off'); continue; }
-    if (isDone(s.infohash)) continue;
+    if (isDone(s.infohash) && !(s.flavor === 'ids' && reopenIds.has(s.infohash))) continue;
     if (s.flavor === 'ids' && s.infohash && pairAnalysis.has(s.infohash)) continue;   // analysed; its data pair is next
     const key = attemptKey(peerId, s);
     if (seen.has(key)) continue;
