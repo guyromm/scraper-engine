@@ -2,7 +2,12 @@
 // p2p-msg.mjs '<json message>' — send ONE runtime message to the engine (from the dashboard host page, a
 // legitimate sender, exactly like peer-heads.mjs) and print the JSON reply. Dev-side tool, e.g.:
 //   node tools/p2p-msg.mjs '{"type":"p2p:reannounce","why":"p2p-heal"}'
-const PORT = process.env.CfT_PORT || process.env.CDP_PORT || '9224';
+// The port: env first, then the repo .env's CfT_PORT (as db.mjs does), then 9224. Without the .env step, a shell
+// without CfT_PORT (e.g. `./app <slug> push --install`) asked the wrong port, and the re-instantiate failed with
+// "fetch failed" on a host whose Chrome runs elsewhere.
+import { readFileSync } from 'node:fs';
+const envPort = () => { try { return readFileSync(new URL('../.env', import.meta.url), 'utf8').match(/^\s*CfT_PORT\s*=\s*["']?(\d+)/m)?.[1]; } catch { return undefined; } };
+const PORT = process.env.CfT_PORT || process.env.CDP_PORT || envPort() || '9224';
 const list = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
 let host = list.find(t => (t.url || '').includes('dashboard-host/host') && t.webSocketDebuggerUrl);
 if (!host) {
