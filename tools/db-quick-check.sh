@@ -91,6 +91,13 @@ check_one() {
   # A real SQLite error in the reply (SQLITE_INTERRUPT from the ceiling, a build without the INSERT-form exemption,
   # a syntax error) means the check ended without writing a row: report it now instead of polling 4 h for nothing.
   if echo "$reply" | grep -q 'SQLITE_'; then res="FAILED [$tgt]: $(echo "$reply" | head -c 300)"; fi
+  # A DB that was OFFLINE when the check was sent (a Chrome restart in progress: 'database is offline', or no extension
+  # page at all) never ran it, and no done row will ever come. 12-09 00:41Z: the last table was sent during a restart,
+  # the script polled for 30 min and would have restarted Chrome at its cap with capture live. Report NOT RUN now; the
+  # table stays in deferred.txt for the next slot.
+  if [ -z "$res" ] && echo "$reply" | grep -q 'database is offline\|No Chrome extension page'; then
+    echo "result: {\"target\":\"$tgt\",\"state\":\"not_run\",\"why\":\"DB offline when sent\"}"; return
+  fi
   # Poll until THIS run's row for THIS target says done (up to 4 h, the statement's own ceiling). Polls made while the
   # worker is busy queue behind the check and fail at the relay's 45 s; each is a one-row read.
   for i in $(seq 1 490); do   # 5 s for the first minute (most tables take seconds), then 30 s: about 4 h in all

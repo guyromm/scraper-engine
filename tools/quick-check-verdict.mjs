@@ -35,6 +35,7 @@ for (const raw of results) {
   let run;
   try { run = JSON.parse(raw); } catch { unfinished.push(raw.slice(0, 80)); continue; }
   if (run.state === 'deferred') { deferred.push(`${run.target} (last ${run.last_s}s)`); continue; }
+  if (run.state === 'not_run') { unfinished.push(`${run.target} (not run: ${run.why || 'DB offline'})`); continue; }
   if (run.state === 'capped') { cappedNow.push(`${run.target} (stopped at ${run.after_s}s)`); continue; }
   if (run.state !== 'done' || !Array.isArray(run.result)) { unfinished.push(String(run.target)); continue; }
   checked++;
