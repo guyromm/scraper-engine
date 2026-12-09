@@ -1145,10 +1145,15 @@ self.onmessage = async (e) => {
         result = payload.slug === 'engine' ? await engineMigrationStatus(db) : await appMigrationStatusFor(db, payload.slug);
         break;
       // consent to a DESTRUCTIVE or HEAVY migration (never auto-applied), then apply it now.
-      case 'scraper:migrate-consent':
-        if (!payload.slug || payload.id == null) throw new Error('slug and id required');
-        result = payload.slug === 'engine' ? await engineMigrationConsent(db, payload.id, log) : await appMigrationConsent(db, payload.slug, payload.id, log);
+      case 'scraper:migrate-consent': {
+        // MIGRATION ID AS migrationId (2026-12-09, #355/15): this handler unpacks the message as { id, type, ...payload },
+        // so a consent's own `id` field was swallowed as the message id and every consent failed 'slug and id required'
+        // (websites 0002 had to be consented by writing its _meta key). The migration id now travels as migrationId.
+        const mid = payload.migrationId ?? payload.migration_id;
+        if (!payload.slug || mid == null) throw new Error('slug and migrationId required');
+        result = payload.slug === 'engine' ? await engineMigrationConsent(db, mid, log) : await appMigrationConsent(db, payload.slug, mid, log);
         break;
+      }
       // roll the schema back to version `to` via the stored down scripts; destructive ones need force.
       // Pass `oid` = the app rev to stand up afterwards (else the current package re-applies the ups).
       // For the engine, the running build re-applies its ups at next boot — downgrade the engine code too.
