@@ -291,6 +291,9 @@ let _kickTimer = null;
 // DOWNLOAD OUTCOMES ARE PERSISTED (2026-10-19). A 5 GB download completed and then failed to land, and the only record
 // was a 100-line in-memory ring that catalog chatter rotated away within minutes. Every completed / written / failed
 // download now also goes to the log table (source='p2p'), so it can be diagnosed after the fact.
+// A closed range's data file holding fewer rows than this share of its ids pair's count is SHORT (#393/3). The two are
+// built from the same rowid range together, so they should match; 0.95 leaves room for nothing but noise.
+const SHORT_DATA_RATIO = 0.95;
 function persistP2p(level, msg) {
   try { if (_queryWorker) _queryWorker(`INSERT INTO log (source, level, msg) VALUES ('p2p',$1,$2)`, [level, String(msg).slice(0, 500)]).catch?.(() => {}); } catch {}
 }
@@ -3609,6 +3612,27 @@ async function runAnalyzeOnce(dlKey, fileName) {
       // after the schema was fixed. Still throttled by minIntervalMs, so a permanently bad seed
       // cannot spin.
       const transientWholeCallFailure = (!!ingestError || failed > 0) && inserted === 0;
+      // SHORT DATA FILE (2026-12-09, #393/3). A closed range's data file must hold every row its ids pair listed (same
+      // rowid range, built together). A peer built 6+ data seeds without frames (11-22..12-03) whose files held 3-60% of
+      // the rows; the receiver ingested what was there, recorded the range 'ingested' for good, and the rest never came
+      // over (12-02: ids 58,208 rows, data 6,204). Now: when the file holds clearly fewer rows than its ids analysis counted,
+      // the range is recorded 'short' (settled: pulling the same file again cannot help; the seeder's re-cut comes under
+      // a new infohash) and an error goes to the log (source p2p, 'SHORT DATA FILE'), which the dev p2p-heal worker
+      // escalates. Ranges with no ids analysis in memory are not judged.
+      let shortFile = null;
+      if (rinfo && !transientWholeCallFailure) {
+        let idsRows = null;
+        for (const r of analyzeResults.values()) {
+          if (r.rangeInfohash && r.rangeInfohash === rinfo.pairInfohash) { idsRows = Number(r.stats?.totalFileRows) || null; break; }
+        }
+        const dataRows = Number(ingestResult?.total) || (inserted + failed + skipped);
+        if (idsRows && dataRows < idsRows * SHORT_DATA_RATIO) {
+          shortFile = { idsRows, dataRows };
+          persistP2p('error', `SHORT DATA FILE ${fm?.table || '?'} [${rinfo.lo}..${rinfo.hi}] from ${peerLabel(dlKey.split(':')[0])}: `
+            + `data ${dataRows} rows vs ids ${idsRows} (inserted ${inserted}); range recorded 'short', the seeder must re-cut it`);
+          logMsg(`${dlTag}: SHORT data file — ${dataRows.toLocaleString()} rows vs ${idsRows.toLocaleString()} listed by its ids pair`);
+        }
+      }
       if (transientWholeCallFailure) {
         // Show it as failed in the UI, but mark it RETRYABLE (transientDlKeys) — NOT completed,
         // NOT permanently failed. computeDownloadQueue re-picks transient keys after minIntervalMs.
@@ -3622,11 +3646,11 @@ async function runAnalyzeOnce(dlKey, fileName) {
         completedDlKeys.add(dlKey);
         // A closed range is now resolved for good — both its data infohash and its ids pair (no need to re-analyse).
         if (rinfo) {
-          const verdict = partial && failed > 0 ? 'partial' : 'ingested';
+          const verdict = shortFile ? 'short' : partial && failed > 0 ? 'partial' : 'ingested';
           const rule2Space = ingestResult?.missingSightings === true;
           recordRangeDone([
             rangeRow({ verdict, inserted, failed, rule2Space }),
-            rangeRow({ infohash: rinfo.pairInfohash, flavor: 'ids', verdict: 'ingested', rule2Space }),
+            rangeRow({ infohash: rinfo.pairInfohash, flavor: 'ids', verdict: shortFile ? 'short' : 'ingested', rule2Space }),
           ]).catch(() => {});
         }
         if (partial && failed > 0) {
