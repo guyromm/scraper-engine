@@ -41,7 +41,16 @@ CHECKPOINT_REPEAT="${CHECKPOINT_REPEAT:-10}"   # re-escalate a standing account 
 # automated traffic into a checkpointed account. Name the real condition and its action instead (still escalated).
 checkpoint_url() {   # prints the first tab url that is an account checkpoint for this app, if any
   case "$1" in
-    facebook)  echo "$TABS" | grep -m1 -E '^https://(www|web|m)\.facebook\.com/checkpoint/' ;;
+    facebook)
+      local f; f=$(echo "$TABS" | grep -m1 -E '^https://(www|web|m)\.facebook\.com/checkpoint/')
+      # LOGGED OUT (2026-12-09, #543): FB had only the checkpoint check, so a logged-out FB would read as "ok" while
+      # posts, reactions and DMs stop (Marketplace still works logged out). No `c_user` cookie = logged out, the same
+      # presence-only check as IG's sessionid below (the value is never read).
+      if [ -z "$f" ] && echo "$TABS" | grep -q '^https://www\.facebook\.com/' \
+         && [ "$(node "$DIR/tools/cdp-has-cookie.mjs" facebook.com c_user 2>/dev/null)" = no ]; then
+        f="LOGGED OUT (no FB c_user cookie): $(echo "$TABS" | grep -m1 '^https://www\.facebook\.com/')"
+      fi
+      echo "$f" ;;
     instagram)
       local u; u=$(echo "$TABS" | grep -m1 -E '^https://www\.instagram\.com/(challenge|accounts/suspended|auth_platform)/')
       # LOGGED OUT (2026-11-11, #212): after the lock-recovery page expired, IG dropped the session and the tab sat on
