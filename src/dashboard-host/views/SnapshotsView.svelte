@@ -10,8 +10,8 @@
   // scope: 'engine' → ALL enabled apps' snapshot tables; a tablePrefix string → only that
   // app's tables. Table list is manifest-driven (snap:tables), NOT hardcoded.
   // only: the sub-tabs this mount shows (#431 step 1: the shell's Data tab shows snapshot/dump/analyze/ingest, its P2P
-  // tab shows network). null = all five, as before.
-  let { scope = 'engine', only = null } = $props();
+  // tab shows network). Required since the #431 cleanup (12-09): the standalone all-five-tabs page is gone.
+  let { scope = 'engine', only } = $props();
 
   // Humanize a table name into a label (strip prefix + _all_snapshot, title-case).
   function labelFor(name) {
@@ -65,7 +65,7 @@
 
   // Sub-tab: snapshot | dump | analyze | ingest | network
   const SUB_TABS = ['snapshot', 'dump', 'analyze', 'ingest', 'network'];
-  const shown = (only && only.length) ? SUB_TABS.filter((t) => only.includes(t)) : SUB_TABS;
+  const shown = SUB_TABS.filter((t) => only.includes(t));
   const stabFromHash = getHashParams().get('stab') || 'network';
   let subTab = $state(shown.includes(stabFromHash) ? stabFromHash : shown[0]);
   $effect(() => {
@@ -1057,7 +1057,7 @@
 
 <div class="wrap">
   <div class="page-head">
-    <h2>{only ? (shown.length === 1 ? ({ network: 'P2P', snapshot: 'Snapshot run' }[shown[0]] || 'Data') : shown.includes('snapshot') ? 'Data' : 'Transfer') : 'Snapshot Transfer'}</h2>
+    <h2>{shown.length === 1 ? ({ network: 'P2P', snapshot: 'Snapshot run' }[shown[0]] || 'Data') : shown.includes('snapshot') ? 'Data' : 'Transfer'}</h2>
     {#if shown.length > 1}
     <div class="sub-tabs">
       {#if shown.includes('snapshot')}<button class:on={subTab === 'snapshot'} onclick={() => subTab = 'snapshot'}>Snapshot</button>{/if}

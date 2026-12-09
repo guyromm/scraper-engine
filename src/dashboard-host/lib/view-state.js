@@ -10,10 +10,10 @@
 // `chrome.appState` bridge instead — do not use this file there.
 //
 // Hash shape is `#/?tool=db&dbtab=retire` or `#/?scope=engine&tab=config&ctab=remotes` (#431). Host keys (`scope`,
-// `tab`, `tool`, and the legacy `app`/`eview`) are never touched here; each view namespaces its own key (`dbtab`,
+// `tab`, `tool`) are never touched here; each view namespaces its own key (`dbtab`,
 // `ctab`, …) so two views can't collide.
 
-const HOST_KEYS = new Set(['scope', 'tab', 'tool', 'app', 'eview']);
+const HOST_KEYS = new Set(['scope', 'tab', 'tool']);
 
 function params() {
   return new URLSearchParams((location.hash || '').replace(/^#\/?\??/, ''));
