@@ -34,7 +34,7 @@
 #   QC_SLOT=weekly|extra  'extra' = the second night slot: checks only the tables listed in .db-quick-check/deferred.txt
 #                    (typically with a longer QC_CAP_S), and removes each one that finishes. A table capped there too is
 #                    reported as NOT checked.
-#   QC_TABLE_CAPS="t1=S1,t2=S2"  PER-TABLE OVERRIDE of QC_CAP_S (#188/2, guy's (a) on 12-09: the yad2 recommendations
+#   QC_TABLE_CAPS="t1=S1,t2=S2"  PER-TABLE OVERRIDE of QC_CAP_S (#188/2, the maintainer's (a) on 12-09: the yad2 recommendations
 #                    table did not finish in 30 min, so it alone gets 60 min in the extra slot). Unlisted tables keep QC_CAP_S.
 QC_MODE="${QC_MODE:-tables}"; [[ "$QC_MODE" =~ ^(tables|whole)$ ]] || { echo "bad QC_MODE" >&2; exit 2; }
 QC_IGNORE="${QC_IGNORE:-__corrupt\$}"; QC_NOTIFY="${QC_NOTIFY:-always}"; QC_TASK="${QC_TASK:-#188}"
