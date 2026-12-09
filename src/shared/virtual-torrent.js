@@ -266,7 +266,7 @@ async function* streamTableAsZstdJsonl(queryFn, table, timeRange, onProgress, op
              FROM (SELECT rowid AS rid, ${lenExpr} AS b FROM "${table}" WHERE rowid > $1 AND rowid <= $2 ORDER BY rowid LIMIT ${DUMP_BATCH}))
            WHERE cum - b < ${SEED_BATCH_BYTES}`,
           [lastRid, opts.maxRowid]);
-        const hi = cut.rows?.[0]?.hi;
+        const hi = _okRows(cut, 'batch cut')[0]?.hi;
         if (hi == null) { st.queryMs += _now() - _t; break; }
         hiRid = hi; lim = DUMP_BATCH;
       }
@@ -274,7 +274,7 @@ async function* streamTableAsZstdJsonl(queryFn, table, timeRange, onProgress, op
         `SELECT rowid AS "__rid", ${cols} FROM "${table}" WHERE rowid > $1 AND rowid <= $2 ORDER BY rowid LIMIT ${lim}`,
         [lastRid, hiRid]);
       st.queryMs += _now() - _t; st.batches++;
-      if (!result.rows || result.rows.length === 0) break;
+      if (_okRows(result, 'rowid batch').length === 0) break;
       let batchBytes = 0;
       _t = _now();
       for (const row of result.rows) {
@@ -301,7 +301,7 @@ async function* streamTableAsZstdJsonl(queryFn, table, timeRange, onProgress, op
   while (true) {
     const { sql, params, keyCols, observedAt } = buildBatchSql(table, timeRange, lastKey, batchSize, opts);
     const result = await queryFn(sql, params);
-    if (!result.rows || result.rows.length === 0) break;
+    if (_okRows(result, 'key batch').length === 0) break;
     let batchBytes = 0;
 
     for (const row of result.rows) {
@@ -338,6 +338,19 @@ async function* streamTableAsZstdJsonl(queryFn, table, timeRange, onProgress, op
   }
 }
 
+// A FAILED QUERY IS NOT THE END OF THE TABLE (2026-12-09, #393/3). The offscreen's watchdog answers a lost worker reply
+// with a RESOLVED { error: 'watchdog: worker response lost' } (no rows), and a worker SQL error comes back the same way.
+// The stream loops read "no rows" as "range exhausted", so a reply lost mid-build (a restart closing the DB, a wedge)
+// ended the seed early as if complete: gma6 served short data files that peers ingested as whole ranges (yad2 real
+// estate #17349: ~6,200 of 58,208 rows; cars #15211, hulyo #16114 and others, 10-19..12-03). Every stream query now
+// throws on an error reply, so the build fails, its .part file is aborted and the seed is cut again later.
+function _okRows(result, what) {
+  if (!result || result.error || !Array.isArray(result.rows)) {
+    throw new Error(`seed stream ${what}: ${result?.error || 'no rows array in the reply'}`);
+  }
+  return result.rows;
+}
+
 // ---- On-demand frame regeneration (board #36, docs/P2P-SEED-SERVING.md §3) ----
 
 /**
@@ -352,7 +365,7 @@ export async function regenerateFrame(queryFn, table, { ridLo, ridHi, cols, flav
   const result = await queryFn(
     `SELECT ${cols.map(_vq).join(', ')} FROM "${table}" WHERE rowid >= $1 AND rowid <= $2 ORDER BY rowid`, [ridLo, ridHi]);
   const parts = []; let n = 0;
-  for (const row of result.rows || []) {
+  for (const row of _okRows(result, 'frame regen')) {
     const o = {}; for (const c of cols) o[c] = row[c];   // the pinned key order, whatever order the driver returns
     if (rowType === 'id') _idsTrim(o);                    // exactly as the stream wrote it (NULL rederived_at omitted)
     const line = enc.encode(JSON.stringify({ _table: table, _type: rowType, ...o }) + '\n');
