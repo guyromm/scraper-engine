@@ -18,7 +18,7 @@
 // Default working dir for slug 'yad2' is apps/yad2 (the checkout location).
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, existsSync, statSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, homedir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -256,6 +256,31 @@ function push(slug, dir, { install = false } = {}) {
     console.log(`[push] note: no scraper row for '${slug}' — created objects/refs only.`);
   }
   console.log(`[push] done: ${wrote} objects written, ${skipped} already present; HEAD=${headSha.slice(0,12)}; ${refRows.length} refs`);
+  pushGitolite(slug, dir);
+}
+
+// EVERY APP HAS A GITOLITE REPO (task #705, 2026-12-09): "we might have catastrophes there". Every publish also pushes
+// the app's branches to <appGitolite.url>/<slug> (the first push creates the repo), fast-forward only, with this
+// instance's OWN key from .dev-instance.json "appGitolite": {"url": "git@<host>:scraper-engine", "key": "<ssh key path>"}.
+// `-F /dev/null` + IdentitiesOnly: a Host block in ~/.ssh/config for the git host can carry another user's key, and ssh
+// offered that one first (12-09: the server logged the connection as that user). A failure is loud but does not undo
+// the publish above.
+function pushGitolite(slug, dir) {
+  let cfg = null;
+  try { cfg = JSON.parse(readFileSync(join(ROOT, '.dev-instance.json'), 'utf8')).appGitolite; } catch {}
+  if (!cfg?.url || !cfg?.key) { console.log('[gitolite] WARNING: not pushed (no appGitolite {url, key} in .dev-instance.json)'); return; }
+  const key = cfg.key.replace(/^~(?=\/)/, homedir());
+  if (!existsSync(key)) { console.log(`[gitolite] WARNING: not pushed (key ${cfg.key} missing)`); return; }
+  const url = `${cfg.url.replace(/\/$/, '')}/${slug.toLowerCase()}`;
+  const ssh = `ssh -F /dev/null -i ${JSON.stringify(key)} -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o UserKnownHostsFile=${JSON.stringify(join(homedir(), '.ssh', 'known_hosts'))}`;
+  try {
+    execFileSync('git', ['-C', dir, 'push', '-q', url, 'refs/heads/*:refs/heads/*'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_SSH_COMMAND: ssh }, timeout: 300000 });
+    console.log(`[gitolite] pushed ${slug} branches to ${url}`);
+  } catch (e) {
+    const err = String(e.stderr || e.message).split('\n').filter((l) => l && !/^\[migrations\]|^remote:\s*$/.test(l)).slice(-3).join(' | ');
+    console.log(`[gitolite] WARNING: push to ${url} FAILED: ${err}`);
+  }
 }
 
 
