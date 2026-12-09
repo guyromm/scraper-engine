@@ -657,7 +657,7 @@ export async function runSnapshot(db, log, opts = {}) {
     // what records the queue-stats history INSIDE the extension (no dev worker) — see the app's
     // queue_stats_ts table + manifest rollup config.
     stepT0 = Date.now();
-    try { await refreshRollups(db, log); } catch (e) { log('snapshot', `rollups error: ${e.message}`, 'error'); }
+    try { await refreshRollups(db, log, yieldLock); } catch (e) { log('snapshot', `rollups error: ${e.message}`, 'error'); }
     matResults.push({ target: '@rollups', refreshed: 0, ms: Date.now() - stepT0 });
 
     // GENERIC INCREMENTAL AGGREGATES — see refreshAggregates() below.
@@ -987,7 +987,10 @@ async function refreshMaterialized(db, cfg, log) {
 // Each job appends LONG-format rows (at, metric, value) to `table` at most once per `every`
 // minutes (throttled via a _meta watermark). Each metric's SQL must return a single scalar.
 // Fully generic: the engine bakes in no app metrics/tables — the app owns what it records.
-async function refreshRollups(db, log) {
+// yieldLock (2026-12-09, #65): the step timings showed rollups holding the connection 9.7-15.9 s per tick (runs 3233,
+// 3234) with no yield between metrics, while FB's queries timed out behind them (09:18Z, up to 36 s late). Each metric
+// now gives the connection back after it runs, and one slower than 1 s is logged with its time so it can be made cheap.
+async function refreshRollups(db, log, yieldLock = () => new Promise(r => setTimeout(r, 0))) {
   let runtimes = [];
   try { runtimes = await enabledScraperRuntimes(db); } catch { return; }
   for (const rt of runtimes) {
@@ -1017,16 +1020,20 @@ async function refreshRollups(db, log) {
       let wrote = 0;
       for (const [metric, sql] of Object.entries(job.metrics)) {
         let value = null;
+        const mT0 = Date.now();
         try {
           const r = await db.query(String(sql));
           const row = r.rows?.[0];
           if (row) value = Number(Object.values(row)[0]);
           if (!Number.isFinite(value)) value = null;
         } catch (e) { if (log) log('snapshot', `rollup '${target}'.${metric} query error: ${e.message}`, 'warn'); }
+        const mMs = Date.now() - mT0;
+        if (mMs >= 1000 && log) log('snapshot', `rollup '${target}'.${metric}: ${mMs}ms`, 'warn');
         try {
           await db.query(`INSERT INTO "${target}" (metric, value) VALUES ($1, $2)`, [metric, value]);
           wrote++;
         } catch (e) { if (log) log('snapshot', `rollup '${target}' insert error: ${e.message}`, 'error'); }
+        await yieldLock();
       }
       // Advance the watermark to now.
       try {
