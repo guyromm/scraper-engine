@@ -6,8 +6,6 @@
 
   // DB IS A CONTAINER (2026-08-09). SQL moved under here from the top-level nav, and Retire (the
   // `r` archival screen) joins it — all three are "the database", and the header was getting long.
-  // `initialTab` lets the legacy `#/?eview=sql` deep link land straight on the SQL tab.
-  let { initialTab = 'info' } = $props();
   const DB_TABS = [
     { id: 'info',   label: 'Info' },
     { id: 'sql',    label: 'SQL' },
@@ -15,12 +13,11 @@
   ];
   // URL-PERSISTED (2026-08-10). This was a plain $state, so a refresh on DB → Retire dumped the user
   // back on Info. Per the hard rule in CLAUDE.md, every screen-changing click goes in the URL.
-  // `initialTab` (from the legacy #/?eview=sql deep link) only applies when the hash has no dbtab.
   const DB_TAB_IDS = DB_TABS.map(t => t.id);
   // Old links used dbtab=retire before the tab was renamed; keep them working rather than dumping
   // the user on Info.
   const LEGACY_TAB = { retire: 'httplog' };
-  let tab = $state(readViewKey('dbtab', [...DB_TAB_IDS, ...Object.keys(LEGACY_TAB)], DB_TABS.some(t => t.id === initialTab) ? initialTab : 'info'));
+  let tab = $state(readViewKey('dbtab', [...DB_TAB_IDS, ...Object.keys(LEGACY_TAB)], 'info'));
   if (LEGACY_TAB[tab]) tab = LEGACY_TAB[tab];
   function pickTab(id) { tab = id; writeViewKey('dbtab', id); }
 

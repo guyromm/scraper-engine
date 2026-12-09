@@ -24,7 +24,7 @@ if (!host) {
   const extid = new URL(ext.url).host;
   const bws = (await (await fetch(`http://127.0.0.1:${PORT}/json/version`)).json()).webSocketDebuggerUrl;
   const b = new WebSocket(bws); await new Promise(r => b.on('open', r));
-  let bid = 0; b.send(JSON.stringify({ id: ++bid, method: 'Target.createTarget', params: { url: `chrome-extension://${extid}/src/dashboard-host/host.html#/?eview=config` } }));
+  let bid = 0; b.send(JSON.stringify({ id: ++bid, method: 'Target.createTarget', params: { url: `chrome-extension://${extid}/src/dashboard-host/host.html#/?scope=engine&tab=config` } }));
   await new Promise(r => setTimeout(r, 3000)); b.close();
   const l2 = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
   host = l2.find(t => (t.url || '').includes('dashboard-host/host') && t.webSocketDebuggerUrl);

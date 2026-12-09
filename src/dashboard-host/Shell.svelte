@@ -1,8 +1,8 @@
 <script>
   // Engine dashboard SHELL (#431 step 1, doc:ext-ui-review). ONE navigation model: a SCOPE switch (Engine, or one
   // app) and the SAME six screen kinds at every scope (Overview, Data, Targets, P2P, Config, Logs), plus engine-only
-  // TOOLS (Apps, DB, Assistant). URL: #/?scope=engine|<slug>&tab=<kind>, or #/?tool=<id>. The old #/?eview=… and
-  // #/?app=… links are rewritten on load (legacyRoute), so bookmarks keep working.
+  // TOOLS (Apps, DB, Assistant). URL: #/?scope=engine|<slug>&tab=<kind>, or #/?tool=<id>. The pre-#431 #/?eview=… and
+  // #/?app=… links were rewritten on load until 12-09 (a week after the URL moves); now they land on the default screen.
   // Step 1 mounts the EXISTING views under their new places; later steps replace them one screen kind at a time.
   // An app's own dashboard (sandboxed iframe, loaded from its DB package via the broker) is its Overview for now.
   import { onMount } from 'svelte';
@@ -36,7 +36,6 @@
     { id: 'assistant', label: 'Assistant' }, // local-LLM chat (the maintainer, 11-29: keep, under Tools)
   ];
   const TOOL_IDS = TOOLS.map((t) => t.id);
-  const DATA_SUBTABS = ['snapshot', 'dump', 'analyze', 'ingest'];
   const TRANSFER_SUBTABS = ['dump', 'analyze', 'ingest'];
   // DATA tab (#431 step 3, doc:ext-ui-review mapping): 'tables' = the rowid-paged table browser, 'snapshot' = the
   // snapshot run and its history, 'transfer' = manual Dump / Analyze / Ingest in one sub-tab. In the URL as dsub. Old
@@ -99,40 +98,12 @@
 
   // Reserved top-level hash keys the host owns; everything else is the ACTIVE APP's own UI substate
   // (e.g. whatsapp's selected chat + search filters), which we persist in the SAME hash so it
-  // survives a full page reload and hand back to the app on init. `app`/`eview` are the pre-#431 keys, still reserved
-  // so a legacy link is never mistaken for app substate.
+  // survives a full page reload and hand back to the app on init.
   // dsub (the Data sub-tab, incl. an app panel) is the engine's: the app substate written by writeAppState must not drop it.
-  const HOST_KEYS = new Set(['scope', 'tab', 'tool', 'app', 'eview', 'dsub', 'tsub']);
+  const HOST_KEYS = new Set(['scope', 'tab', 'tool', 'dsub', 'tsub']);
   function hashParams() { return new URLSearchParams((location.hash || '').replace(/^#\/?\??/, '')); }
 
-  // OLD LINKS -> NEW PLACES (doc:ext-ui-review section 3). Returns the rewritten params, or null when the hash has no
-  // legacy key. Keys the old views own (stab, dbtab, sr, cmode, app substate…) are kept.
-  function legacyRoute(h) {
-    if (!h.has('app') && !h.has('eview')) return null;
-    const out = new URLSearchParams();
-    const app = h.get('app'), v = h.get('eview');
-    const rest = [...h.entries()].filter(([k]) => k !== 'app' && k !== 'eview');
-    if (app) { out.set('scope', app); out.set('tab', 'overview'); }
-    else if (v === 'snapshots') { out.set('scope', 'engine'); out.set('tab', DATA_SUBTABS.includes(h.get('stab')) ? 'data' : 'p2p'); }
-    else if (v === 'network') { out.set('scope', 'engine'); out.set('tab', 'p2p'); }
-    else if (v === 'sync') { out.set('scope', 'engine'); out.set('tab', 'config'); out.set('ctab', 'remotes'); }
-    else if (v === 'config') { out.set('scope', 'engine'); out.set('tab', 'config'); }
-    else if (v === 'logs') { out.set('scope', 'engine'); out.set('tab', 'logs'); }
-    else if (v === 'db') out.set('tool', 'db');
-    else if (v === 'sql') { out.set('tool', 'db'); if (!h.has('dbtab')) out.set('dbtab', 'sql'); }
-    else if (v === 'apps') out.set('tool', 'apps');
-    else if (v === 'llm') out.set('tool', 'assistant');
-    else { out.set('scope', 'engine'); out.set('tab', 'overview'); }
-    for (const [k, val] of rest) if (!out.has(k)) out.set(k, val);
-    return out;
-  }
-  // Rewrite a legacy hash in place (replace: the old URL is not a separate place to come Back to).
-  function upgradeLegacyHash() {
-    const next = legacyRoute(hashParams());
-    if (next) history.replaceState(null, '', location.href.split('#')[0] + '#/?' + next.toString());
-  }
   function getHash() {
-    upgradeLegacyHash();
     const h = hashParams();
     const tool = h.get('tool'), scope = h.get('scope');
     if (tool && TOOL_IDS.includes(tool)) return { kind: 'tool', id: tool };
@@ -205,7 +176,7 @@
       'view', 'chat', 'msg', 'pk', 'pid',   // WA: active screen / open chat / message / person / cross-channel
     ]);
   }
-  // Merge the app's reported substate into the hash WITHOUT disturbing the host key (app=/eview=).
+  // Merge the app's reported substate into the hash WITHOUT disturbing the host keys (scope/tab/tool).
   // Empty values are dropped so the URL stays clean. PUSHES a history entry only when a NAV key changed;
   // otherwise REPLACES in place (hashchange still fires; active app id unchanged so no iframe remount).
   function writeAppState(state) {

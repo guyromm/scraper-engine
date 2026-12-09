@@ -15,7 +15,7 @@ if (!host) {
   const bws = (await (await fetch(`http://127.0.0.1:${PORT}/json/version`)).json()).webSocketDebuggerUrl;
   const b = new WebSocket(bws); await new Promise(r => b.onopen = r);
   await new Promise(r => { b.onmessage = r; b.send(JSON.stringify({ id: 1, method: 'Target.createTarget',
-    params: { url: `chrome-extension://${extid}/src/dashboard-host/host.html#/?eview=config`, background: true } })); });
+    params: { url: `chrome-extension://${extid}/src/dashboard-host/host.html#/?scope=engine&tab=config`, background: true } })); });
   b.close();
   for (let i = 0; i < 20 && !host; i++) {
     await new Promise(r => setTimeout(r, 500));

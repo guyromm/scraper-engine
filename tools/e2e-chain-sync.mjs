@@ -82,7 +82,7 @@ async function saveArtifacts(port, tag) {
   try {
     const list = await fetch(`http://127.0.0.1:${port}/json`).then((r) => r.json());
     const extId = (list.find((t) => (t.url || '').startsWith('chrome-extension://')) || {}).url?.split('/')[2];
-    const url = `chrome-extension://${extId}/src/dashboard-host/host.html#/?app=${SCOPE ? SCOPE.app : 'facebook'}`;
+    const url = `chrome-extension://${extId}/src/dashboard-host/host.html#/?scope=${SCOPE ? SCOPE.app : 'facebook'}&tab=overview`;
     const t = await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(url)}`, { method: 'PUT' }).then((r) => r.json());
     await cdpCall(t.webSocketDebuggerUrl, 'Emulation.setDeviceMetricsOverride', { width: 1500, height: 1600, deviceScaleFactor: 1, mobile: false });
     for (const wait of [45000, 30000]) {   // the FB dashboard runs 20-30 s of reads on first open
