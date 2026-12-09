@@ -274,7 +274,7 @@ export async function runAppMigrations(db, opts) {
         if ((m.destructive || heavyWhy) && !prebuilt && !(await hasConsent(db, slug, m.id))) {
           const kind = [m.destructive && 'DESTRUCTIVE', heavyWhy && 'HEAVY'].filter(Boolean).join(' + ');
           res.blocked = { id: m.id, reason: `${kind.toLowerCase()} migration awaiting consent` };
-          L(`migration ${tag(m)} is ${kind} (${[m.destructive && m.reason, heavyWhy].filter(Boolean).join('; ')}) — NOT auto-applied. It and every later migration wait for consent: scraper:migrate-consent {slug:'${slug}', id:${m.id}}. ${slug === 'engine' ? 'The engine' : 'The app'} may misbehave on the old schema until then.`, 'error');
+          L(`migration ${tag(m)} is ${kind} (${[m.destructive && m.reason, heavyWhy].filter(Boolean).join('; ')}) — NOT auto-applied. It and every later migration wait for consent: scraper:migrate-consent {slug:'${slug}', migrationId:${m.id}}. ${slug === 'engine' ? 'The engine' : 'The app'} may misbehave on the old schema until then.`, 'error');
           break;
         }
         const sp = `appmig_${String(slug).replace(/[^A-Za-z0-9_]/g, '_')}_${m.id}`;

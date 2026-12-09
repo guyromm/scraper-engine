@@ -106,7 +106,7 @@ never default: `ALLOW_UNMIGRATED_SCHEMA=1`.
 - App views are dropped before pending migrations run (a view blocks DROP/RENAME COLUMN) and recreated in the
   same instantiate.
 - **Destructive migrations are never auto-applied.** They wait for consent:
-  `scraper:migrate-consent {slug, id}` (sets `_meta app_migration_consent:<slug>:<id>` and re-instantiates).
+  `scraper:migrate-consent {slug, migrationId}` (sets `_meta app_migration_consent:<slug>:<id>` and re-instantiates).
   Until then the app runs on the old schema; status shows them as pending.
 - A published migration whose UP text later changed is detected by checksum and logged; it is not re-run.
 - An older app rev on a newer DB (rollback of code only) is left alone and logged.
@@ -117,7 +117,7 @@ never default: `ALLOW_UNMIGRATED_SCHEMA=1`.
   so this never happens for new revs.
 
 Worker messages: `scraper:migrations {slug}` (status: ledger + pending + consent state),
-`scraper:migrate-consent {slug, id}`, `scraper:migrate-down {slug, to, oid?, force?}` (rollback via the stored
+`scraper:migrate-consent {slug, migrationId}`, `scraper:migrate-down {slug, to, oid?, force?}` (rollback via the stored
 DOWN scripts, newest first; destructive ones need `force`; pass `oid` = the app rev to stand up afterwards,
 otherwise the current package re-applies the ups on its next instantiate).
 
@@ -183,7 +183,7 @@ node tools/check-app-migrations.mjs .
   `-- @heavy: yes — <what and why>`; the checker refuses it otherwise, and the runner treats an
   undeclared one as heavy anyway. Heavy migrations, like destructive ones, are **never auto-applied** —
   at boot one would hold the single connection for the whole table (the r.op backfill: ~2 h, capture
-  dead). They wait for `scraper:migrate-consent {slug:'engine', id}`. Prefer an additive column + a
+  dead). They wait for `scraper:migrate-consent {slug:'engine', migrationId}`. Prefer an additive column + a
   resumable background backfill (r.op / r.app in `migrations.js`).
 - Blocked or invalid engine migrations are recorded in `_meta engine_migration_blocked` (JSON).
 - `scraper:migrations` / `scraper:migrate-consent` / `scraper:migrate-down` accept `slug: 'engine'`. A

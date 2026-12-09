@@ -188,7 +188,7 @@ while true; do
     # Engine migrations ran at boot. A DESTRUCTIVE/HEAVY one waits for consent (scraper:migrate-consent
     # {slug:'engine', id}) and the engine runs on the old schema until then — surface it, never silently.
     blocked=$(node tools/db.mjs -tA "SELECT value FROM _meta WHERE key='engine_migration_blocked'" 2>/dev/null | head -1)
-    [ -n "$blocked" ] && alert "migblocked:$dbh" "ENGINE MIGRATION BLOCKED after update to @${dbh:0:8}: ${blocked:0:400} — needs consent (scraper:migrate-consent {slug:'engine', id}) or a fix"
+    [ -n "$blocked" ] && alert "migblocked:$dbh" "ENGINE MIGRATION BLOCKED after update to @${dbh:0:8}: ${blocked:0:400} — needs consent (scraper:migrate-consent {slug:'engine', migrationId}) or a fix"
   else
     alert "backend:$dbh" "ERROR: backend did NOT come back within 120s after build — check chrome/$LOGFILE"
   fi
