@@ -54,7 +54,11 @@ let workerBusy = false;
 // reached the worker until it finished; it now yields the DB lock between frames/compare batches (read-only).
 // snap:seed-histogram added 2026-11-11: now chunked with yieldLock (the Snapshots page's histograms held the DB
 // 20:00-20:21Z); without detaching, its yields had nobody to yield to (a probe still waited 24.6 s).
-const DETACHED_OPS = new Set(['snap:dump', 'snap:ingest', 'snap:ingest-batch', 'snap:analyze', 'snap:seed-histogram']);
+// snap:run + cleanup:run added 2026-12-09 (#65): the worker runs both OUTSIDE its blanket lock and yields between tables,
+// materializations, rollup metrics and aggregate batches, but here they still took workerBusy, so for the whole 20-30 s
+// tick nothing else reached the worker: FB/IG db:query calls timed out at every tick (12-09 14:56Z: a one-row _meta
+// lookup answered 24.8 s late, while the tick's longest single statement was 5.3 s).
+const DETACHED_OPS = new Set(['snap:dump', 'snap:ingest', 'snap:ingest-batch', 'snap:analyze', 'snap:seed-histogram', 'snap:run', 'cleanup:run']);
 const detachedIds = new Set();
 
 function enqueue(msg, meta) {
