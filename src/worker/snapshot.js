@@ -575,9 +575,14 @@ export async function runSnapshot(db, log, opts = {}) {
     // that mark their floor with /*@floor*/…/*@/floor*/, re-run the CURRENT view over older-rev rows whose capture is
     // still in r and rewrite their derived columns in place (UPDATE only; keys, observedAt, req_id and import
     // provenance untouched). Bounded r.id windows, 8 s shared budget per tick, yieldLock between windows. See rederive.js.
+    // STEP TIMINGS (2026-12-09, #65): a tick took 20-26 s while its tables summed to 2-4 s, and nothing said where the
+    // rest went (FB's db-timeouts land in that gap). Re-derive, each materialization, rollups and aggregates now record
+    // their ms in materialized_json; the steps that are not a materialization carry an '@' target and refreshed 0.
     let rederived = [];
+    let stepT0 = Date.now();
     try { rederived = await runRederive(db, log, { snapshotMap, engineSha, yieldLock, onProgress }); }
     catch (e) { log('snapshot', `re-derive error: ${e.message}`, 'error'); }
+    matResults.push({ target: '@rederive', refreshed: 0, ms: Date.now() - stepT0 });
 
     // GENERIC materialized-table refresh. Each app declares zero or more materialized
     // tables in its manifest (materialized: [...]); the engine maintains each with the
@@ -637,9 +642,10 @@ export async function runSnapshot(db, log, opts = {}) {
       // the single allowed sql-mat proceed). refreshMaterialized's own everyMinutes gate still applies.
       if (isSqlMat(cfg) && i !== allowedSqlMat) { deferredSqlMats++; continue; }
       let refreshed = 0;
+      const matT0 = Date.now();
       try { refreshed = await refreshMaterialized(db, cfg, log) || 0; }
       catch (e) { log('snapshot', `materialized '${cfg.target}' error: ${e.message}`, 'error'); }
-      matResults.push({ target: cfg.target, refreshed });
+      matResults.push({ target: cfg.target, refreshed, ms: Date.now() - matT0, ...(isSqlMat(cfg) ? { sql: true } : {}) });
       onProgress({ phase: 'materialized', target: cfg.target, refreshed, index: i, count: materialized.length });
       await yieldLock();   // materializations are window-function heavy — yield between each
     }
@@ -650,10 +656,14 @@ export async function runSnapshot(db, log, opts = {}) {
     // metric's SQL and append (at, metric, value) rows to the (long-format) target table. This is
     // what records the queue-stats history INSIDE the extension (no dev worker) — see the app's
     // queue_stats_ts table + manifest rollup config.
+    stepT0 = Date.now();
     try { await refreshRollups(db, log); } catch (e) { log('snapshot', `rollups error: ${e.message}`, 'error'); }
+    matResults.push({ target: '@rollups', refreshed: 0, ms: Date.now() - stepT0 });
 
     // GENERIC INCREMENTAL AGGREGATES — see refreshAggregates() below.
+    stepT0 = Date.now();
     try { await refreshAggregates(db, log, yieldLock); } catch (e) { log('snapshot', `aggregates error: ${e.message}`, 'error'); }
+    matResults.push({ target: '@aggregates', refreshed: 0, ms: Date.now() - stepT0 });
 
     const duration = Date.now() - started;
     if (runId != null) {
