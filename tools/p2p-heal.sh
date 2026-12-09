@@ -70,6 +70,11 @@ fast_heal_check() {
   if [ -z "$last" ]; then st_set last_log_id "$(q "SELECT COALESCE(MAX(id),0) FROM log")"; return; fi
   local rows; rows=$(q "SELECT id||'|'||msg FROM log WHERE id > $last AND source='p2p' AND msg LIKE 'joinError%' ORDER BY id LIMIT 50")
   local maxid; maxid=$(q "SELECT COALESCE(MAX(id),$last) FROM log WHERE id > $last")
+  # SHORT DATA FILE (2026-12-09, #393/3): the engine logs a closed range whose data file held clearly fewer rows than
+  # its ids pair listed (a short seed on the peer). Those rows never come over until the peer re-cuts the range, so
+  # every one is escalated, same window as the join errors.
+  local short; short=$(q "SELECT msg FROM log WHERE id > $last AND id <= ${maxid:-$last} AND source='p2p' AND msg LIKE 'SHORT DATA FILE%' ORDER BY id LIMIT 5")
+  [ -n "$short" ] && notify "P2P SHORT DATA FILE (#393/3), the peer must re-cut: $(echo "$short" | tr '\n' ' ' | cut -c1-600)"
   [ -n "$maxid" ] && st_set last_log_id "$maxid"
   [ -z "$rows" ] && return
   local names ids hit="" hitpid=""
