@@ -169,6 +169,31 @@ async function smallHere(db, upSql) {
   return `${sizes.join(', ')} rows (< ${limit}, _meta app_migration_heavy_rows)`;
 }
 
+// A MIGRATION THAT DELETES OR CHANGES ROWS RETIRES THE TABLE'S SEEDS (2026-12-10, #355/15, ext-caladan board #9217). A seed
+// lists the rows its table held when it was cut, and only GROWTH re-seeds a table (MAX(rowid) - max_rowid), so a seed cut
+// before a DELETE kept offering the deleted rows: websites 0006 dropped 563 duplicate rows on both peers and each peer's
+// older seed brought them straight back to the other (12-10 11:12Z / 11:23Z). After a migration whose UP runs DELETE or
+// UPDATE on a table, every live seed of that table is retired in the same savepoint; the seed pass then finds the table
+// unseeded and cuts a fresh seed from the current rows within one cycle.
+function changedRowTables(sql) {
+  const out = new Set();
+  const re = /\b(?:UPDATE|DELETE\s+FROM)\s+"?([A-Za-z0-9_]+)"?/gi;
+  let m; while ((m = re.exec(String(sql || ''))) !== null) out.add(m[1]);
+  return [...out];
+}
+async function retireSeedsOf(db, tables) {
+  const done = [];
+  for (const t of tables) {
+    try {
+      const live = Number((await rowsOf(db, `SELECT COUNT(*) AS n FROM p2p_seeds WHERE table_name = ? AND retired_at IS NULL`, [t]))[0]?.n) || 0;
+      if (!live) continue;
+      await db.query(`UPDATE p2p_seeds SET retired_at = datetime('now') WHERE table_name = ? AND retired_at IS NULL`, [t]);
+      done.push(`${t}: ${live}`);
+    } catch {}   // no p2p_seeds table (a bare test DB): nothing to retire
+  }
+  return done;
+}
+
 async function hasConsent(db, slug, id) {
   const r = await rowsOf(db, `SELECT value FROM _meta WHERE key = ?`, [consentKey(slug, id)]);
   return String(r[0]?.value ?? '') === '1';
@@ -328,6 +353,8 @@ export async function runAppMigrations(db, opts) {
           // reported by the drift check below.
           await execScript(db, indexIfNotExists(xf(m.up)));
           await record(db, slug, sha, 'up', entries[m.id], m, xf);
+          const retired = await retireSeedsOf(db, changedRowTables(xf(m.up)));
+          if (retired.length) L(`migration ${tag(m)} changed rows: retired the live seeds of ${retired.join(', ')} (re-cut from the current rows next seed pass)`);
           if (prebuilt) L(`migration ${tag(m)} is heavy only for its index build, and every index it creates already exists: recorded without consent (nothing to build)`);
           await db.query(`RELEASE ${sp}`);
           res.applied.push(m.id);
