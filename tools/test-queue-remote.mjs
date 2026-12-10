@@ -53,11 +53,15 @@ assert.equal(items.length, 3); assert.equal(db.prepare(`SELECT cursor FROM queue
 assert.ok(!items[0].payload.includes('Friend'), 'person name stripped');
 assert.equal(items[1].channel, 'fb'); assert.equal(items[0].body, 'hi 1');
 // a sender finishes one, another is left working for 2 h
-db.exec(`UPDATE queue_item SET status='done', outcome='sent', done_at=CURRENT_TIMESTAMP WHERE item_id='u1'`);
+db.exec(`UPDATE queue_item SET status='done', outcome='sent', done_at=CURRENT_TIMESTAMP, sender_id='61596914320267' WHERE item_id='u1'`);
 db.exec(`UPDATE queue_item SET status='working', attempted_at=datetime('now','-2 hours') WHERE item_id='u3'`);
 r = await mod.runQueueRemotes();
 assert.equal(r.results[0].reported, 2, JSON.stringify(r));
-assert.deepEqual(reports.map((x) => [x.id, x.outcome]).sort(), [['u1', 'sent'], ['u3', 'failed']]);
+// an interrupted item is 'uncertain', never 'failed' (a remote may re-queue a failed item: a second message)
+assert.deepEqual(reports.map((x) => [x.id, x.outcome]).sort(), [['u1', 'sent'], ['u3', 'uncertain']]);
+// the acting account is reported (#751); omitted when unknown
+assert.equal(reports.find((x) => x.id === 'u1').sender_id, '61596914320267');
+assert.equal(reports.find((x) => x.id === 'u3').sender_id, undefined);
 assert.match(reports.find((x) => x.id === 'u3').reason, /interrupted/);
 r = await mod.runQueueRemotes();
 assert.equal(r.results[0].skipped, 'not due', 'nothing to report twice');

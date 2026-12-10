@@ -132,13 +132,15 @@ async function sweepInterrupted(remote) {
 
 async function report(remote) {
   if (!remote.report_url) return { reported: 0 };
-  const rows = await q(`SELECT item_id, outcome, reason, done_at, message_id, thread_id FROM queue_item
+  const rows = await q(`SELECT item_id, outcome, reason, done_at, message_id, thread_id, sender_id FROM queue_item
                          WHERE remote_id = ? AND status = 'done' AND reported_at IS NULL ORDER BY seq LIMIT ${REPORT_BATCH}`, [remote.id]);
   if (!rows.length) return { reported: 0 };
   const items = rows.map((r) => ({ id: r.item_id, outcome: r.outcome || 'failed', reason: r.reason || undefined,
     at: r.done_at ? new Date(r.done_at.replace(' ', 'T') + 'Z').toISOString() : undefined,
     // the platform's ids (the remote's contract: message_id required for 'sent', thread_id optional); omitted when unknown
-    message_id: r.message_id ? String(r.message_id) : undefined, thread_id: r.thread_id ? String(r.thread_id) : undefined }));
+    message_id: r.message_id ? String(r.message_id) : undefined, thread_id: r.thread_id ? String(r.thread_id) : undefined,
+    // the sending account's platform user id, so the remote can check WHO acted (#751); omitted when unknown
+    sender_id: r.sender_id ? String(r.sender_id) : undefined }));
   const res = await postJson(remote, remote.report_url, { _items: items });
   const rejected = new Map((Array.isArray(res?.rejected) ? res.rejected : []).map((x) => [String(x.id), String(x.why || '')]));
   const ok = rows.filter((r) => !rejected.has(r.item_id));
