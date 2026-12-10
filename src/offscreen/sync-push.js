@@ -399,6 +399,16 @@ async function pushRemote(remote, drainHard = false) {
                            WHERE ${keyCols.map((c) => `p."${c}" = t."${c}"`).join(' AND ')}
                              AND p."${observedAt}" ${firstOnly ? `< t."${observedAt}"` : '<= $1'})`
       : '';
+    // THE SWEEP'S OWN DEDUP (2026-12-10, #162/4/4). A swept row has observedAt <= the watermark, so for a per-sighting
+    // remote the walk's predicate ("a sighting at or below the watermark exists") always matched the row ITSELF and
+    // the sweep sent nothing: a peer's Marketplace rows imported behind the watermark never left this instance (12-03
+    // to 12-10, ~9k TLV rows from a peer). In the sweep, "already sent" means an EARLIER-INSERTED sighting at or below the
+    // watermark (rowid = insert order), never the row itself. First-sighting remotes keep their predicate.
+    const dedupPredLate = (!everySighting && keyCols.length && !firstOnly && wm)
+      ? ` AND NOT EXISTS (SELECT 1 FROM "${remote.snapshot_table}" p
+                           WHERE ${keyCols.map((c) => `p."${c}" = t."${c}"`).join(' AND ')}
+                             AND p.rowid < t.rowid AND p."${observedAt}" <= $1)`
+      : dedupPred;
     // PER-REMOTE ROW FILTER (2026-10-19, sync_remote.row_filter): a SQL boolean over the snapshot row (alias t) that a
     // row must satisfy to be sent, e.g. keep client-b's Marketplace pet terms out of the classifier push (board #21).
     // Filtered-out rows are simply never sent; the empty-batch path below still advances the watermark past them.
@@ -420,7 +430,7 @@ async function pushRemote(remote, drainHard = false) {
       rows = await q(
         `SELECT t.rowid AS _late_rid, t.*${computedSel(pushOptionsFor(remote))} FROM "${remote.snapshot_table}" t
           WHERE t.rowid > ${Math.trunc(lateCursor)} AND t.rowid <= ${Math.trunc(lateHi)}
-            AND t."${observedAt}" <= $1${bfPred}${dedupPred}${filterPred}
+            AND t."${observedAt}" <= $1${bfPred}${dedupPredLate}${filterPred}
           ORDER BY t.rowid ASC
           LIMIT ${effBatch}`,
         [wm]
