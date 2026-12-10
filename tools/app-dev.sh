@@ -153,7 +153,7 @@ next_path() {
     case "$p" in */bundle.js|*/collector.bundle.js|*.css|*/.git/*) ;; *)
       local s k; s="$(printf '%s' "$p" | sed -E 's#^apps/([^/]+)/.*#\1#')"
       case "$p" in apps/*/content/*) k=collector ;; apps/*/dashboard/*|apps/*/*.svelte) k=dashboard ;; *) k=both ;; esac
-      if [ -z "${BURST[$s]}" ]; then BURST[$s]="$p|$k"
+      if [ -z "${BURST[$s]:-}" ]; then BURST[$s]="$p|$k"
       elif [ "${BURST[$s]#*|}" != "$k" ]; then BURST[$s]="$p|both"; fi ;;
     esac
     read -r -t 3 p || break
