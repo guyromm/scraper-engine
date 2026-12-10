@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS queue_item (  /* Items taken from a queue_remote (see
   reason       TEXT,
   message_id   TEXT,                                  -- platform message id of a sent item (reported as message_id)
   thread_id    TEXT,                                  -- platform thread/conversation id, when known
+  sender_id    TEXT,                                  -- the account that acted (platform user id), reported as sender_id (#751)
   pulled_at    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   attempted_at TEXT,
   done_at      TEXT,
