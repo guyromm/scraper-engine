@@ -111,12 +111,65 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 // the extension (agent-b #1589: the extension renderer died "V8 OOM" after 18.9 h; dev-a's SW heap had 1.4 GB
 // committed). captureMapSizes() is exposed on the SW global so the sizes can be read over CDP.
 function clearTab(tabId) {
+  imageResponses.delete(tabId);
   const pfx = tabId + ':';
   for (const key of [...pendingRequests.keys(), ...finishedRequests]) {
     if (key.startsWith(pfx)) cleanup(key);
   }
 }
-globalThis.captureMapSizes = () => ({ pendingRequests: pendingRequests.size, pendingResponses: pendingResponses.size, finishedRequests: finishedRequests.size, attachedTabs: attachedTabs.size });
+// PICTURES FROM THE BROWSER'S OWN CACHE (#729, guy 12-10: "taking cached browser pics is the standard practice for
+// scraper engine apps whenever pics are needed"). An app asks for the bytes of pictures its page has ALREADY shown
+// ({type:'img:cached', urls}); nothing here ever makes a request to the site. Two reads, both over the debugger
+// capture already holds on the tab, so cross-origin CDN pictures (fbcdn, cdninstagram, img.yad2) work as well as
+// same-origin ones:
+//   1. Network.getResponseBody by the image response's requestId (noted below from Network.responseReceived): the
+//      exact bytes the page received, while the renderer still buffers them;
+//   2. Page.getResourceContent from the main frame's resource tree: what the page holds in memory for that URL.
+// Neither: a miss, and the app records the URL with empty bytes (never a fetch). Per tab, the newest
+// IMG_PER_TAB image responses are remembered (url -> requestId, mime), cleared with the tab (clearTab).
+const imageResponses = new Map();   // tabId -> Map(url -> {requestId, mime})
+const IMG_PER_TAB = 500;
+function noteImage(tabId, url, requestId, mime) {
+  if (!url || url.startsWith('data:')) return;
+  let m = imageResponses.get(tabId);
+  if (!m) { m = new Map(); imageResponses.set(tabId, m); }
+  m.delete(url); m.set(url, { requestId, mime: String(mime).split(';')[0].trim() });
+  if (m.size > IMG_PER_TAB) m.delete(m.keys().next().value);
+}
+const _b64 = (r) => (r.base64Encoded ? r.body ?? r.content : btoa(unescape(encodeURIComponent(r.body ?? r.content ?? ''))));
+async function cachedImages(tabId, urls) {
+  const want = [...new Set((Array.isArray(urls) ? urls : []).map(String))].slice(0, 40);
+  if (!tabId || !attachedTabs.has(tabId)) return { error: 'img:cached: this tab has no capture debugger (not a worker tab)', results: want.map((url) => ({ url, miss: true })) };
+  const seen = imageResponses.get(tabId) || new Map();
+  let tree = null;
+  const results = [];
+  for (const url of want) {
+    let out = null;
+    const hit = seen.get(url);
+    if (hit) {
+      try {
+        const r = await chrome.debugger.sendCommand({ tabId }, 'Network.getResponseBody', { requestId: hit.requestId });
+        if (r && r.body) out = { url, mime: hit.mime, b64: _b64(r), via: 'response' };
+      } catch {}   // evicted from the renderer's buffer: try the resource tree
+    }
+    if (!out) {
+      try {
+        if (!tree) tree = (await chrome.debugger.sendCommand({ tabId }, 'Page.getResourceTree'))?.frameTree || {};
+        const res = (tree.resources || []).find((x) => x.url === url);
+        if (res || hit) {
+          const r = await chrome.debugger.sendCommand({ tabId }, 'Page.getResourceContent', { frameId: tree.frame.id, url });
+          if (r && r.content) out = { url, mime: (res && res.mimeType) || (hit && hit.mime) || '', b64: _b64(r), via: 'resource' };
+        }
+      } catch {}
+    }
+    if (out && !/^image\//.test(out.mime)) out = null;
+    if (out && (out.b64.length < 136 || out.b64.length > 20e6)) out = null;   // < ~100 bytes: not a picture; > ~15 MB: refuse
+    results.push(out || { url, miss: true });
+  }
+  return { results };
+}
+globalThis.cachedImages = cachedImages;
+globalThis.captureMapSizes = () => ({ pendingRequests: pendingRequests.size, pendingResponses: pendingResponses.size, finishedRequests: finishedRequests.size, attachedTabs: attachedTabs.size, imageTabs: imageResponses.size });
 
 // Clean up on tab close
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -210,6 +263,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 
   if (method === 'Network.responseReceived') {
     const { requestId, response } = params;
+    if (/^image\//.test(response.mimeType || '')) noteImage(tabId, response.url, requestId, response.mimeType);
     const key = tabId + ':' + requestId;
     const req = pendingRequests.get(key);
     if (!req) return;

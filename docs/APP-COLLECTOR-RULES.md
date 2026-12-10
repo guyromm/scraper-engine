@@ -103,6 +103,25 @@ The four obligations, in priority order:
   re-arms it. A fixed multi-hour hold idles through a recovered endpoint. (IG liker rate-limit backoff —
   [[ig-rest-likers-bypass-grid]].)
 
+## 5. PICTURES COME FROM THE BROWSER CACHE — never a second download (guy 12-10, #729)
+
+guy: "taking cached browser pics is the standard practice for scraper engine apps whenever pics are needed."
+
+- **Whenever an app needs a picture's bytes, it reads them from what the page already received**, through the
+  engine's one helper: `chrome.runtime.sendMessage({type: 'img:cached', urls})` from the collector, answered with
+  `{results: [{url, mime, b64, via} | {url, miss: true}]}` (at most 40 urls per call). The engine reads the bytes
+  over the capture debugger it already holds on the worker tab (`Network.getResponseBody` by the image response's
+  request id, else `Page.getResourceContent` from the page's resource tree), so a CDN picture on another host
+  (fbcdn, cdninstagram, img.yad2) works as well as a same-origin one. Nothing in it makes a request.
+- **Ask while the page that showed the picture is still open** (right after it loaded, before navigating on):
+  the renderer keeps what that page received, not the history of every page.
+- **A miss stays a miss:** record the URL and leave the bytes empty. Never `fetch(url)` it, never fetch it later
+  from the offscreen, a tool or a consumer's server: that is a second download the site sees, and the bytes may
+  not be what the page showed.
+- Store each picture once (an `<app>_images` table keyed by its URL, e.g. `websites_images`), and push it as bytes
+  (bytea hex) next to the rows that name it.
+- Do not write a per-app cache reader: if `img:cached` misses something it should have, fix the helper.
+
 ## The one-line test for each rule
 
 - PERFORM: "If I re-ran the last hour, would the NEW-row count be > 0? Is my ranking blind to what I
@@ -113,3 +132,4 @@ The four obligations, in priority order:
   within-bucket pick deterministic (always the same one) or randomised?"
 - ESCALATE: "From the DB alone — no page, no CDP — can I see which targets are dead and whether anything
   was collected? Would my monitor fire if yield went to zero while the collector kept 'running'?"
+- PICTURES: "Does any picture byte I store come from anything other than `img:cached` on the page that showed it?"
