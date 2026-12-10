@@ -140,7 +140,8 @@ function heavyReason(m, bigTables) {
 const HEAVY_ROWS_DEFAULT = 200000;
 function rewrittenTables(sql) {
   const out = new Set();
-  const re = /\b(?:CREATE\s+(?:UNIQUE\s+)?INDEX\b[^;]*?\sON|ALTER\s+TABLE|UPDATE|DELETE\s+FROM|INSERT\b[^;]*?\bSELECT\b[^;]*?\bFROM|REINDEX)\s+"?([A-Za-z0-9_]+)"?/gi;
+  // CREATE TABLE … AS SELECT … FROM t copies t, like INSERT … SELECT (ext-caladan, #722/1 rev 2).
+  const re = /\b(?:CREATE\s+(?:UNIQUE\s+)?INDEX\b[^;]*?\sON|ALTER\s+TABLE|UPDATE|DELETE\s+FROM|INSERT\b[^;]*?\bSELECT\b[^;]*?\bFROM|CREATE\s+TABLE\b[^;]*?\bAS\s+SELECT\b[^;]*?\bFROM|REINDEX)\s+"?([A-Za-z0-9_]+)"?/gi;
   let m; while ((m = re.exec(String(sql || ''))) !== null) out.add(m[1]);
   return [...out];
 }
@@ -151,8 +152,17 @@ async function smallHere(db, upSql) {
   if (!tables.length) return null;
   const sizes = [];
   for (const t of tables) {
-    let n = 0;
-    try { n = Number((await rowsOf(db, `SELECT MAX(rowid) AS n FROM "${t.replace(/"/g, '')}"`))[0]?.n) || 0; } catch { n = 0; }   // a missing table is empty
+    const tq = `"${t.replace(/"/g, '')}"`;
+    // FAIL CLOSED (ext-caladan, #722/1 rev 2): only a table that does not exist counts as empty. A WITHOUT ROWID table
+    // (no rowid to MAX) is measured by a bounded count that stops at the limit; anything that can't be measured waits.
+    const exists = (await rowsOf(db, `SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?`, [t]).catch(() => [])).length > 0;
+    if (!exists) { sizes.push(`${t}=0 (not there yet)`); continue; }
+    let n = null;
+    try { n = Number((await rowsOf(db, `SELECT MAX(rowid) AS n FROM ${tq}`))[0]?.n) || 0; } catch { n = null; }
+    if (n == null) {
+      try { n = Number((await rowsOf(db, `SELECT COUNT(*) AS n FROM (SELECT 1 FROM ${tq} LIMIT ${limit})`))[0]?.n); } catch { n = null; }
+      if (!Number.isFinite(n)) return null;   // not measurable: wait for consent
+    }
     if (n >= limit) return null;
     sizes.push(`${t}=${n}`);
   }
