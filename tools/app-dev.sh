@@ -102,7 +102,8 @@ deploy() { # $1 = slug, $2 = what ('dashboard'|'collector'|'both')
   [ "$what" != dashboard ] && [ -f "$app/vite.collector.config.js" ] && { npx vite build --config "$app/vite.collector.config.js" >/dev/null 2>&1 && echo "  ✓ collector bundle" || echo "  ✗ collector build FAILED"; }
   ensure_dev_branch "$app" || return 1
   git -C "$app" add -A
-  git -C "$app" commit -q -m "app-dev: $slug $what $(date +%s)" 2>/dev/null && echo "  ✓ committed to dev" || echo "  = no change to commit"
+  local committed=0
+  git -C "$app" commit -q -m "app-dev: $slug $what $(date +%s)" 2>/dev/null && { committed=1; echo "  ✓ committed to dev"; } || echo "  = no change to commit"
   # ./app push runs the schema-MIGRATION GATE (docs/APP-SCHEMA-MIGRATIONS.md). If it refuses, STOP —
   # enabling/reloading would just re-run the previously published rev and hide the refusal.
   # --install: run dev HERE (the explicit install path). Peers still get only master.
@@ -113,8 +114,22 @@ deploy() { # $1 = slug, $2 = what ('dashboard'|'collector'|'both')
     echo "  ✗ PUSH REFUSED — NOT enabled/reloaded. Schema change without a migration? → node tools/new-app-migration.mjs $app <name>"
     return 1
   fi
+  # NOTHING NEW, NOTHING TO DO (#162/4/4/1, 2026-12-10). A file event with no new commit and nothing written to the
+  # store (a git merge or checkout rewriting files, a save without changes) used to run the whole enable + reload
+  # anyway. Each reload is one page load on every worker tab, which is what pushed the Facebook account past its
+  # hourly page-load budget.
+  if [ "$committed" = 0 ] && printf '%s' "$out" | grep -q ' 0 objects written'; then
+    echo "  = $slug unchanged in the store — not re-enabled, no tab reloaded"
+    return 0
+  fi
   echo "  → $(enable_app "$slug")   (dashboard hot-reloads automatically)"
-  [ "$what" != dashboard ] && reregister_and_reload_collector
+  # NO UNREGISTER-ALL + RELOAD-ALL HERE (#162/4/4/1, 2026-12-10). tools/reload-collectors.mjs unregistered EVERY
+  # collector and reloaded EVERY app's worker tab; the service worker's register-collectors alarm then read the empty
+  # registration as a loss and forced a recovery that reloaded all tabs again (2 to 3 Facebook page loads per deploy,
+  # 2 to 6 deploys per merge). The engine already handles a new collector: when installed_sha changes it
+  # re-registers and reloads ONLY that app's tabs ("collector code changed for <slug> → reloaded N tab(s)", within a
+  # minute). reload-collectors.mjs stays for manual recovery.
+  [ "$what" != dashboard ] && echo "  → the engine re-registers $slug's collector and reloads only its tab(s) within ~1 min"
 }
 
 # --- Watch set: every apps/<slug>/ (or just the one) ---------------------------
@@ -129,12 +144,25 @@ fi
 
 echo "app-dev: watching ${#WATCH[@]} app(s): ${WATCH[*]}  (CDP $CDP_PORT). Save to deploy."
 # Watch each app dir recursively; the changed FILE tells us the slug + which bundle to rebuild.
-while read -r fullpath; do
-  # fullpath like: apps/whatsapp/dashboard/App.svelte
-  case "$fullpath" in
-    */bundle.js|*/collector.bundle.js|*.css|*/.git/*) continue ;;   # ignore build outputs / git
-  esac
-  slug="$(printf '%s' "$fullpath" | sed -E 's#^apps/([^/]+)/.*#\1#')"
+# ONE DEPLOY PER BURST (#162/4/4/1, 2026-12-10): a merge or an editor save writes several files (and git writes each
+# as create + move), and every event ran its own full deploy — 6 deploys in 2 minutes for one websites merge. Collect
+# the events until 3 s pass with none, then deploy each app once with the widest kind seen.
+next_path() {
+  local p; declare -gA BURST=(); read -r p || return 1
+  while :; do
+    case "$p" in */bundle.js|*/collector.bundle.js|*.css|*/.git/*) ;; *)
+      local s k; s="$(printf '%s' "$p" | sed -E 's#^apps/([^/]+)/.*#\1#')"
+      case "$p" in apps/*/content/*) k=collector ;; apps/*/dashboard/*|apps/*/*.svelte) k=dashboard ;; *) k=both ;; esac
+      if [ -z "${BURST[$s]}" ]; then BURST[$s]="$p|$k"
+      elif [ "${BURST[$s]#*|}" != "$k" ]; then BURST[$s]="$p|both"; fi ;;
+    esac
+    read -r -t 3 p || break
+  done
+  return 0
+}
+while next_path; do
+ for slug in "${!BURST[@]}"; do
+  fullpath="${BURST[$slug]%|*}"; kind="${BURST[$slug]#*|}"
   [ -n "$ONLY" ] && [ "$slug" != "$ONLY" ] && continue
   # only deploy apps that are actually registered in the running extension
   # An EMPTY list means the extension could not answer (DB busy, Chrome restarting), not "no apps registered"
@@ -147,12 +175,8 @@ while read -r fullpath; do
     continue
   fi
   case "$reg" in *",$slug,"*) : ;; *) echo "  (skip $slug — not registered in the running extension)"; continue ;; esac
-  sleep 0.4   # debounce editor multi-writes
-  case "$fullpath" in
-    apps/*/content/*)                                    deploy "$slug" collector ;;
-    apps/*/dashboard/*|apps/*/*.svelte)                  deploy "$slug" dashboard ;;
-    *)                                                   deploy "$slug" both ;;   # schema/manifest
-  esac
+  deploy "$slug" "$kind"
+ done
 done < <(
   inotifywait -q -m -e close_write,move,create -r "${WATCH[@]}" \
     --exclude '(bundle\.js|collector\.bundle\.js|\.css|\.git)' --format '%w%f' 2>/dev/null
