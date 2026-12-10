@@ -185,7 +185,7 @@ while true; do
   HOLD_ID=${HOLD%%|*}
   if [ -n "$HOLD_ID" ] && [ "$HOLD_ID" != "${LAST_HOLD_ID:-}" ]; then
     LAST_HOLD_ID=$HOLD_ID
-    escalate "IG REST HOLD — Instagram refused the liker endpoint (${HOLD#*|}) in the last hour, pace 5/h trial. Revert REST_MIN_GAP_MS to 15 min if it repeats."
+    escalate "IG REST HOLD — Instagram refused the liker endpoint (${HOLD#*|}) in the last hour. REST_MIN_GAP_MS is already 15 min (4/h, since 12-07); after a 404 the collector uses the likers dialog for 24 h and re-probes REST once. Check that dialog liker captures continue; repeated daily 404s mean the REST endpoint is gone, not a pacing problem."
   fi
   # IG FOLLOW JOB (2026-10-20, board #34): an action block / challenge on the follow account stops follows for the
   # day (follow:BLOCKED mark) and risks the same session's liker collection — alert ONCE per new block mark.
