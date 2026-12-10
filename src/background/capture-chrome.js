@@ -112,6 +112,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 // committed). captureMapSizes() is exposed on the SW global so the sizes can be read over CDP.
 function clearTab(tabId) {
   imageResponses.delete(tabId);
+  mediaResponses.delete(tabId);
   const pfx = tabId + ':';
   for (const key of [...pendingRequests.keys(), ...finishedRequests]) {
     if (key.startsWith(pfx)) cleanup(key);
@@ -169,7 +170,49 @@ async function cachedImages(tabId, urls) {
   return { results };
 }
 globalThis.cachedImages = cachedImages;
-globalThis.captureMapSizes = () => ({ pendingRequests: pendingRequests.size, pendingResponses: pendingResponses.size, finishedRequests: finishedRequests.size, attachedTabs: attachedTabs.size, imageTabs: imageResponses.size });
+
+// MEDIA BODIES FROM THE BROWSER'S OWN BUFFERS (#242/3/1, 12-10: YouTube frames from the signed-in browser). Same rule
+// as img:cached above: nothing here ever makes a request to the site. A worker tab's video player fetches its media as
+// responses the page receives anyway (YouTube: POSTs to googlevideo.com/videoplayback answered as
+// application/vnd.yt-ump); the newest MEDIA_PER_TAB such responses are remembered when they finish loading (requestId,
+// url, mime, size, time), and {type:'media:cached', mime, since} returns the bytes the renderer still holds for those
+// whose mime matches. Never stored in r (binary, megabytes); the app decides what to keep.
+const mediaResponses = new Map();   // tabId -> [{requestId, url, mime, at, finished}]
+const MEDIA_PER_TAB = 60;
+const MEDIA_MIME_RE = /^(application\/vnd\.yt-ump|video\/|audio\/)/;
+function noteMedia(tabId, url, requestId, mime) {
+  let a = mediaResponses.get(tabId);
+  if (!a) { a = []; mediaResponses.set(tabId, a); }
+  a.push({ requestId, url, mime: String(mime).split(';')[0].trim(), at: Date.now(), finished: false });
+  if (a.length > MEDIA_PER_TAB) a.shift();
+}
+function mediaFinished(tabId, requestId) {
+  const e = (mediaResponses.get(tabId) || []).find((x) => x.requestId === requestId);
+  if (e) e.finished = true;
+}
+async function cachedMedia(tabId, opts = {}) {
+  if (!tabId || !attachedTabs.has(tabId)) return { error: 'media:cached: this tab has no capture debugger (not a worker tab)', results: [] };
+  let re = null;
+  try { re = opts.mime ? new RegExp(String(opts.mime)) : null; } catch { return { error: 'media:cached: bad mime pattern', results: [] }; }
+  const since = Number(opts.since) || 0, maxTotal = 60e6;
+  let total = 0;
+  const results = [];
+  for (const e of mediaResponses.get(tabId) || []) {
+    if (e.at < since || (re && !re.test(e.mime))) continue;
+    if (!e.finished) { results.push({ url: e.url, mime: e.mime, at: e.at, pending: true }); continue; }
+    try {
+      const r = await chrome.debugger.sendCommand({ tabId }, 'Network.getResponseBody', { requestId: e.requestId });
+      const b64 = r && r.body != null ? _b64(r) : '';
+      if (!b64) { results.push({ url: e.url, mime: e.mime, at: e.at, miss: true }); continue; }
+      if (total + b64.length > maxTotal) { results.push({ url: e.url, mime: e.mime, at: e.at, skipped: 'total over 60 MB' }); continue; }
+      total += b64.length;
+      results.push({ url: e.url, mime: e.mime, at: e.at, b64 });
+    } catch { results.push({ url: e.url, mime: e.mime, at: e.at, miss: true }); }   // evicted from the renderer's buffer
+  }
+  return { results };
+}
+globalThis.cachedMedia = cachedMedia;
+globalThis.captureMapSizes = () => ({ pendingRequests: pendingRequests.size, pendingResponses: pendingResponses.size, finishedRequests: finishedRequests.size, attachedTabs: attachedTabs.size, imageTabs: imageResponses.size, mediaTabs: mediaResponses.size });
 
 // Clean up on tab close
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -264,6 +307,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (method === 'Network.responseReceived') {
     const { requestId, response } = params;
     if (/^image\//.test(response.mimeType || '')) noteImage(tabId, response.url, requestId, response.mimeType);
+    if (MEDIA_MIME_RE.test(response.mimeType || '')) noteMedia(tabId, response.url, requestId, response.mimeType);
     const key = tabId + ':' + requestId;
     const req = pendingRequests.get(key);
     if (!req) return;
@@ -312,6 +356,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (method === 'Network.loadingFinished') {
     const { requestId } = params;
     const key = tabId + ':' + requestId;
+    mediaFinished(tabId, requestId);
 
     // If request was already dropped (filtered by mime type), skip
     if (!pendingRequests.has(key)) return;

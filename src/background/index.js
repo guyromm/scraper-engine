@@ -2226,6 +2226,14 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
     fn(sender?.tab?.id, msg.urls).then(sendResponse, (e) => sendResponse({ error: String(e?.message || e) }));
     return true;
   }
+  // { mime, since } -> { results: [{url, mime, at, b64} | {..., miss|pending|skipped}] }: media responses (video player
+  // bodies) this tab has already received, read from the browser (never a request). See cachedMedia() (#242/3/1).
+  if (msg.type === 'media:cached') {
+    const fn = globalThis.cachedMedia;
+    if (!fn) { sendResponse({ error: 'media:cached: no CDP capture backend in this browser' }); return false; }
+    fn(sender?.tab?.id, msg).then(sendResponse, (e) => sendResponse({ error: String(e?.message || e) }));
+    return true;
+  }
   if (msg.type === 'worker:whoami') {
     const tid = sender?.tab?.id;
     _workerTabIdsLoaded.then(() => {
