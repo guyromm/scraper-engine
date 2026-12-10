@@ -7,7 +7,7 @@
 #   - tiktok_autocollect not 1 (paused: say so loudly, never silently);
 #   - YIELD: no 'ok' visit in WIN_H hours while collection is on and not walled (liveness is not yield);
 #   - the client-c push failing (last_error) or not having pushed in PUSH_H hours while new rows exist.
-# A repeated alarm is sent at most once per REPEAT_S for the same text. Heartbeat: .monitor-heartbeats/tiktok-monitor
+# A repeated alarm is sent at most once per REPEAT_S for the same text (a reported wall: once a day). Heartbeat: .monitor-heartbeats/tiktok-monitor
 set -uo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$DIR"
@@ -23,7 +23,7 @@ say() { echo "[tiktok-monitor $(date +%H:%M:%S)] $*"; }
 escalate() {
   local key; key=$(echo "$*" | sha1sum | cut -c1-12)
   local last; last=$(grep "^$key " "$STATE" 2>/dev/null | cut -d' ' -f2)
-  if [ -n "$last" ] && [ $(( $(date +%s) - last )) -lt "$REPEAT_S" ]; then say "(repeat suppressed) $*"; return; fi
+  if [ -n "$last" ] && [ $(( $(date +%s) - last )) -lt "${REPEAT_FOR:-$REPEAT_S}" ]; then say "(repeat suppressed) $*"; return; fi
   { grep -v "^$key " "$STATE" 2>/dev/null; echo "$key $(date +%s)"; } > "$STATE.tmp"; mv "$STATE.tmp" "$STATE"
   bash "$DIR/tools/notify-agent.sh" "TIKTOK INSTANCE (#242/4): $*" >/dev/null 2>&1 || true
   say "ESCALATED: $*"
@@ -44,7 +44,14 @@ while true; do
   wall=$(q "SELECT value FROM _meta WHERE key = 'tiktok_wall'")
   auto=$(q "SELECT value FROM _meta WHERE key = 'tiktok_autocollect'")
   if [ -n "$wall" ]; then
-    escalate "collector STOPPED at a wall: ${wall:0:200}. Look at the tab (screenshot), report on #242/4; clear _meta.tiktok_wall only after that."
+    # A wall already looked at and reported on #242/4 (_meta.tiktok_wall_reported = the same wall value, set by the
+    # agent when it reports) is waiting on a human decision: it repeats once a day, not hourly. A new wall alerts at once.
+    reported=$(q "SELECT value FROM _meta WHERE key = 'tiktok_wall_reported'")
+    if [ "$reported" = "$wall" ]; then
+      REPEAT_FOR=86400 escalate "collector STOPPED at a wall: ${wall:0:200}. Reported on #242/4, waiting for guy's decision (drop TikTok or provide an account); daily reminder."
+    else
+      escalate "collector STOPPED at a wall: ${wall:0:200}. Look at the tab (screenshot), report on #242/4, then set _meta.tiktok_wall_reported to the same value; clear _meta.tiktok_wall only after that."
+    fi
   elif [ "$auto" != "1" ]; then
     escalate "collection is PAUSED (tiktok_autocollect='$auto'). If that is not deliberate and reported, set it back to 1."
   else
