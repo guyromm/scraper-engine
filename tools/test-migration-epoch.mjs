@@ -162,8 +162,14 @@ const epochOf = (db) => db.d.prepare(`SELECT value FROM _meta WHERE key = ?`).ge
   writeFileSync(upP, readFileSync(upP, 'utf8').replace('-- @destructive: no', '-- @destructive: no\n-- @heavy: yes — test: index build'));
   const R2 = { ...files(NEW) };
   let db = mkdb(); await run(db, R1);
+  // #722/1: heavy is measured per instance; threshold 0 makes even this tiny table count as big, so it waits.
+  db.d.exec(`INSERT OR REPLACE INTO _meta (key, value) VALUES ('app_migration_heavy_rows', '0')`);
   let x = await run(db, R2);
-  ok(x.blocked && !x.applied.length, `missing index: heavy migration waits for consent (${JSON.stringify(x.blocked)})`);
+  ok(x.blocked && !x.applied.length, `missing index on a big table: heavy migration waits for consent (${JSON.stringify(x.blocked)})`);
+  // #722/1: the same heavy migration on a SMALL table (default threshold 200,000 rows) applies without consent
+  db = mkdb(); await run(db, R1);
+  x = await run(db, R2);
+  ok(!x.blocked && x.applied.length === 1, `missing index on a small table: heavy migration applies without consent (${JSON.stringify(x.blocked)} ${x.applied} ${x.errors.join(' | ')})`);
   db = mkdb(); await run(db, R1);
   db.d.exec('CREATE INDEX thing_idx ON ep_thing (a, b)');
   x = await run(db, R2);

@@ -108,6 +108,20 @@ never default: `ALLOW_UNMIGRATED_SCHEMA=1`.
 - **Destructive migrations are never auto-applied.** They wait for consent:
   `scraper:migrate-consent {slug, migrationId}` (sets `_meta app_migration_consent:<slug>:<id>` and re-instantiates).
   Until then the app runs on the old schema; status shows them as pending.
+- **Heavy is measured, not guessed (#722/1, guy 12-10).** Definitions:
+  - **destructive** = the UP discards data the DOWN cannot restore (DROP COLUMN/TABLE, narrowing, lossy UPDATE).
+    Always waits for consent, whatever the size.
+  - **heavy** = the UP rewrites or scans a whole table: CREATE INDEX, DROP COLUMN, a table rebuild, UPDATE/DELETE
+    over it, INSERT…SELECT from it, REINDEX/VACUUM.
+  - **Author:** declare it with `-- @heavy: yes — <what>; <table> has ~N rows on the largest instance (est. T s)`.
+    The publish checker still refuses an undeclared rewrite of a `*_snapshot` table, so the estimate is on record.
+  - **Runner, on each instance:** it measures every table the UP touches (`MAX(rowid)`, one seek). When all are under
+    `_meta app_migration_heavy_rows` (default **200,000 rows**, roughly a few seconds of index build in SQLite-WASM),
+    the migration **applies without consent**. The log says "heavy by rule … but small on this instance:
+    `<table>=<rows>`". At or over the line it waits for `scraper:migrate-consent {slug, migrationId}` as before.
+    Precedents: websites 0002 (936 rows, < 1 s) wrongly waited on both hosts; yad2 0006 (~75 GB) rightly needed
+    consent (711 s).
+  - The engine's own `r` rule below is unchanged: `r` is always big.
 - A published migration whose UP text later changed is detected by checksum and logged; it is not re-run.
 - An older app rev on a newer DB (rollback of code only) is left alone and logged.
 - **Drift step** (after migrations): columns/indexes the declared schema has but the table lacks are added;

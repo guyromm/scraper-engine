@@ -130,6 +130,35 @@ function heavyReason(m, bigTables) {
   return hits.length ? `UNDECLARED big-table rewrite: ${hits.join('; ')}` : '';
 }
 
+// HEAVY IS MEASURED, NOT ONLY DECLARED (2026-12-10, #722/1, guy: "who marked it heavy? … guidelines … need to be
+// sharpened"). A heavy migration (declared @heavy, or an undetected big-table rewrite) used to wait for consent on
+// every instance whatever the table's size: websites 0002 rebuilt one unique index over 936 rows (well under a second)
+// and still needed guy's OK on gma6 and stalled caladan. Now the rows of every table its UP rewrites/indexes are
+// measured HERE (MAX(rowid), one b-tree seek each): when all are under _meta app_migration_heavy_rows (default
+// 200,000), it applies without consent and the log names the sizes. Over the line it waits for consent as before.
+// DESTRUCTIVE migrations always wait (they lose data whatever the size).
+const HEAVY_ROWS_DEFAULT = 200000;
+function rewrittenTables(sql) {
+  const out = new Set();
+  const re = /\b(?:CREATE\s+(?:UNIQUE\s+)?INDEX\b[^;]*?\sON|ALTER\s+TABLE|UPDATE|DELETE\s+FROM|INSERT\b[^;]*?\bSELECT\b[^;]*?\bFROM|REINDEX)\s+"?([A-Za-z0-9_]+)"?/gi;
+  let m; while ((m = re.exec(String(sql || ''))) !== null) out.add(m[1]);
+  return [...out];
+}
+async function smallHere(db, upSql) {
+  let limit = HEAVY_ROWS_DEFAULT;
+  try { const v = parseInt((await rowsOf(db, `SELECT value FROM _meta WHERE key = 'app_migration_heavy_rows'`))[0]?.value, 10); if (Number.isFinite(v) && v >= 0) limit = v; } catch {}
+  const tables = rewrittenTables(upSql);
+  if (!tables.length) return null;
+  const sizes = [];
+  for (const t of tables) {
+    let n = 0;
+    try { n = Number((await rowsOf(db, `SELECT MAX(rowid) AS n FROM "${t.replace(/"/g, '')}"`))[0]?.n) || 0; } catch { n = 0; }   // a missing table is empty
+    if (n >= limit) return null;
+    sizes.push(`${t}=${n}`);
+  }
+  return `${sizes.join(', ')} rows (< ${limit}, _meta app_migration_heavy_rows)`;
+}
+
 async function hasConsent(db, slug, id) {
   const r = await rowsOf(db, `SELECT value FROM _meta WHERE key = ?`, [consentKey(slug, id)]);
   return String(r[0]?.value ?? '') === '1';
@@ -271,7 +300,9 @@ export async function runAppMigrations(db, opts) {
       for (const m of pending) {
         const heavyWhy = heavyReason(m, bigTables);
         const prebuilt = !m.destructive && heavyWhy && await indexesAlreadyBuilt(db, xf(m.up));
-        if ((m.destructive || heavyWhy) && !prebuilt && !(await hasConsent(db, slug, m.id))) {
+        const small = !m.destructive && heavyWhy && !prebuilt ? await smallHere(db, xf(m.up)) : null;
+        if (small) L(`migration ${tag(m)} is heavy by rule (${heavyWhy}) but small on this instance: ${small}; applying without consent`);
+        if ((m.destructive || heavyWhy) && !prebuilt && !small && !(await hasConsent(db, slug, m.id))) {
           const kind = [m.destructive && 'DESTRUCTIVE', heavyWhy && 'HEAVY'].filter(Boolean).join(' + ');
           res.blocked = { id: m.id, reason: `${kind.toLowerCase()} migration awaiting consent` };
           L(`migration ${tag(m)} is ${kind} (${[m.destructive && m.reason, heavyWhy].filter(Boolean).join('; ')}) — NOT auto-applied. It and every later migration wait for consent: scraper:migrate-consent {slug:'${slug}', migrationId:${m.id}}. ${slug === 'engine' ? 'The engine' : 'The app'} may misbehave on the old schema until then.`, 'error');
