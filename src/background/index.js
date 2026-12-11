@@ -1013,12 +1013,35 @@ async function clearBotWallIfSet() {
 // Detect it via webNavigation.getFrame().errorOccurred and reload, backing off per tab (2,4,8..32 min)
 // so a dead route is not hammered; the backoff resets once the tab loads cleanly.
 const _errTabBackoff = new Map();   // tabId -> { next: epoch-ms, delay: ms }
+// THE ROUTE CAME BACK: RETRY NOW, NOT AFTER THE BACKOFF (2026-12-11, #65). 12-11 00:23-07:54Z the Chrome proxy's host
+// was offline; every worker tab sat on ERR_TIMED_OUT and each one's backoff grew to the 32-min cap. When the proxy
+// answered again the self-drive apps re-homed within minutes, but the yad2 tabs waited out their backoff and resumed
+// only at 08:17Z (23 min of lost collection). When a pass finds EVERY worker tab on an error page (a network-wide
+// outage, not one site refusing us), the first later pass that finds a worker tab LOADED CLEANLY (status 'complete',
+// no errorOccurred: a tab mid-load also reads errorOccurred=false, so loading tabs do not count) clears all backoffs,
+// so the remaining error tabs reload at once. A single site failing while others load never sets the flag, and keeps
+// the slow backoff.
+let _errTabsAllDown = false;
 async function reloadWorkerTabsOnErrorPages(tabs) {
   const now = Date.now();
+  const frames = [];
   for (const t of tabs || []) {
     let fr = null;
     try { fr = await chrome.webNavigation.getFrame({ tabId: t.id, frameId: 0 }); } catch { continue; }
-    if (!fr || !fr.errorOccurred) { _errTabBackoff.delete(t.id); continue; }
+    frames.push({ t, err: !!(fr && fr.errorOccurred), clean: !!fr && !fr.errorOccurred && t.status === 'complete' });
+  }
+  // Only SETTLED tabs judge "all down": during an outage the self-drive apps keep re-homing, so their tabs are often
+  // mid-load (errorOccurred=false) and would otherwise hide that every finished load failed. An error frame counts as
+  // settled whatever chrome.tabs says: a failed load can leave the tab 'loading' for good (see recoverDeadWorkerTabs).
+  const settled = frames.filter((f) => f.err || f.t.status === 'complete');
+  if (settled.length && settled.every((f) => f.err)) _errTabsAllDown = true;
+  else if (_errTabsAllDown && frames.some((f) => f.clean)) {
+    _errTabsAllDown = false;
+    if (frames.some((f) => f.err)) console.warn('[background] a worker tab loads again after a network-wide outage — retrying every error-page tab now');
+    _errTabBackoff.clear();
+  }
+  for (const { t, err } of frames) {
+    if (!err) { _errTabBackoff.delete(t.id); continue; }
     const b = _errTabBackoff.get(t.id) || { next: 0, delay: 2 * 60 * 1000 };
     if (now < b.next) continue;
     console.warn('[background] worker tab on a network ERROR page — reloading (backoff ' + Math.round(b.delay / 60000) + 'min):', String(t.url).slice(0, 80));
@@ -1646,7 +1669,14 @@ async function recoverDeadWorkerTabs() {
     // / not-yet-loaded URL; recovering then WRONGLY yanks the live worker tab to the base home URL
     // (the "redirects a post to facebook.com/#_fbw=1 and steals focus" bug). Skip loading tabs and the
     // transient about:blank entirely — only a SETTLED tab off its host is genuinely dead.
-    if (tab.status === 'loading') continue;
+    // A LOAD THAT FAILED IS NOT IN TRANSITION (2026-12-11). After ERR_CONNECTION_CLOSED, chrome.tabs can report the tab
+    // 'loading' for good while its main frame shows the network-error page (webNavigation: errorOccurred=true). The
+    // skip above then kept the websites worker on gesher-theatre's error page from 11:33Z with no collector running.
+    // Ask the frame: an error frame is settled and goes on to the checks below.
+    if (tab.status === 'loading') {
+      let fr = null; try { fr = await chrome.webNavigation.getFrame({ tabId, frameId: 0 }); } catch {}
+      if (!(fr && fr.errorOccurred)) continue;
+    }
     if (!url || url === 'about:blank' || url.startsWith('about:')) continue;
     const isErrorPage = url.startsWith('chrome-error:') || url.startsWith('chrome://');
     let owner = appForTab(url);
