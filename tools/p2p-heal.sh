@@ -186,6 +186,25 @@ while true; do
   fi
   st_set dns_sig ""
 
+  # --- 2c. THE PEER'S MACHINE IS OFF THE TAILNET (2026-12-11, #65) --- 12-11 00:23Z caladan went offline (Tailscale:
+  # offline, no ping); this worker restarted our Chrome at 00:39Z "to re-join P2P rooms" and would again after its 6 h
+  # hold. No restart on this side can reach a machine that is down. Each trusted peer's .dev-instance.json "label" is
+  # its tailnet host name: when EVERY stalled peer's host shows offline in `tailscale status`, say that (alert on
+  # change) and do not restart Chrome. A peer whose label is not a tailnet host keeps the normal path.
+  host_off=""; host_unk=""
+  for p in $stalled; do
+    lbl=$(node -e 'try{const j=require(process.argv[1]);const t=(j.trustedPeers||[]).find(x=>x.displayName===process.argv[2]);console.log(t&&t.label||"")}catch{}' "$DIR/.dev-instance.json" "$p" 2>/dev/null)
+    line=$([ -n "$lbl" ] && tailscale status 2>/dev/null | awk -v h="$lbl" '$2==h {print; exit}')
+    if [ -n "$line" ] && echo "$line" | grep -qw offline; then host_off+="$p($lbl) "; else host_unk+="$p "; fi
+  done
+  if [ -n "$host_off" ] && [ -z "$host_unk" ]; then
+    off_msg="peer host OFFLINE on the tailnet: ${host_off% } — the machine itself is down, so no Chrome restart here can bring it back; none was done (P2P resumes when it is back)"
+    if [ "$(st_get hostoff_sig)" = "$host_off" ]; then say "unchanged (alert already sent): $off_msg"
+    else notify "$absent_msg"; notify "$off_msg"; st_set hostoff_sig "$host_off"; fi
+    sleep "$EVENT_S"; continue
+  fi
+  st_set hostoff_sig ""
+
   # --- 3. Chrome restart (fresh room joins) ---
   # DON'T THRASH OUR OWN COLLECTION FOR A PEER-SIDE FAULT (2026-10-08): if the previous heal already
   # restarted Chrome, the peer did NOT come back, and every probe on OUR side is still clean (same
