@@ -177,10 +177,10 @@ while true; do
     fi
     AGEI=${AGE%.*}
     if [ "${AGEI:-9999}" -gt "$CAP_MAX_MIN" ] 2>/dev/null; then
-      shout "*** CAPTURE DEAD *** nothing captured for ${AGE}min — COLLECTION IS DOWN."
+      shout "*** CAPTURE DEAD *** nothing captured for ${AGE}min — COLLECTION IS DOWN. | $(bash "$DIR/tools/proxy-cause.sh")"
     elif [ "${C15:-0}" -eq 0 ] 2>/dev/null; then
       # stall-diag: snapshot debugger/offscreen state now; a restart destroys it (2026-10-19 21:07 stall)
-      shout "*** CAPTURE STALLED *** 0 captures in 15m (cap_age=${AGE}min). | $(cd "$DIR" && timeout 20 node tools/stall-diag.mjs "${CfT_PORT:-9223}" --line 2>&1 | tail -1)"
+      shout "*** CAPTURE STALLED *** 0 captures in 15m (cap_age=${AGE}min). | $(bash "$DIR/tools/proxy-cause.sh") | $(cd "$DIR" && timeout 20 node tools/stall-diag.mjs "${CfT_PORT:-9223}" --line 2>&1 | tail -1)"
     elif [ "${NEW:-0}" -lt "$NEW_MIN" ] 2>/dev/null && [ "$(rx_targets)" = "0" ]; then
       # FB REACTIONS OFF BY CONFIG (2026-10-20, the maintainer: every FB target posts-only). No target collects reactions, so 0 new
       # reactors is the intended state, not low yield: log it, never escalate. Any target with collect_reactions=1
