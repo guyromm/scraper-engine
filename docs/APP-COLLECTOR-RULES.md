@@ -122,7 +122,9 @@ scroll and thus images are not loaded into cache then obviously a separate image
 - **A picture the page NEVER showed may be downloaded in a separate step** when the bytes are really needed. That's
   the case when the collector fetches data without drawing it, e.g. a group visit is its feed replay, which never
   renders the photos. Today that's sync-push's `photos` option (pethelp's group photos): it sends the bytes the
-  app stored from the cache (`<prefix>_images`) first and downloads only the rest. Keep it polite: only the
+  app stored from the cache (`<prefix>_images`) first and downloads only the rest. A collector gets the same
+  with `{type: 'img:cached', urls, download: true}`: cache reads first, a one-time download (`via: 'download'`) only
+  for a URL the page never loaded; store what comes back so it is never asked again. Keep it polite: only the
   pictures a consumer needs, once each, never a crawl of the site's images. If a consumer doesn't need the bytes,
   store the URL and leave the bytes empty.
 - Store each picture once (an `<app>_images` table keyed by its URL, e.g. `websites_images`), and push it as bytes

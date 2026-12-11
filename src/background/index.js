@@ -2248,12 +2248,13 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
   // neither the marker nor the collector's sessionStorage latch. The launcher still adopts that tab as the worker
   // (by host), so the collector stayed idle in it: hulyo ran 0 visits from 11:06 to 13:50 on 11-04. The SW knows
   // which tab it assigned to which worker; answer from that map ({ worker: 'self:<slug>:<wi>' } or null).
-  // { urls } -> { results: [{url, mime, b64, via} | {url, miss:true}] }: pictures this tab has already shown, read from the
-  // browser (never a request to the site). See cachedImages() in capture-chrome.js (#729).
+  // { urls, download? } -> { results: [{url, mime, b64, via} | {url, miss:true}] }: pictures this tab has already shown,
+  // read from the browser; with download:true a picture the page never loaded is fetched once (via 'download'). See
+  // cachedImages() in capture-chrome.js (#729).
   if (msg.type === 'img:cached') {
     const fn = globalThis.cachedImages;
     if (!fn) { sendResponse({ error: 'img:cached: no CDP capture backend in this browser' }); return false; }
-    fn(sender?.tab?.id, msg.urls).then(sendResponse, (e) => sendResponse({ error: String(e?.message || e) }));
+    fn(sender?.tab?.id, msg.urls, { download: msg.download === true }).then(sendResponse, (e) => sendResponse({ error: String(e?.message || e) }));
     return true;
   }
   // { mime, since } -> { results: [{url, mime, at, b64} | {..., miss|pending|skipped}] }: media responses (video player
