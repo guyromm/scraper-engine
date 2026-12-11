@@ -138,7 +138,22 @@ function noteImage(tabId, url, requestId, mime) {
   if (m.size > IMG_PER_TAB) m.delete(m.keys().next().value);
 }
 const _b64 = (r) => (r.base64Encoded ? r.body ?? r.content : btoa(unescape(encodeURIComponent(r.body ?? r.content ?? ''))));
-async function cachedImages(tabId, urls) {
+// DOWNLOAD FALLBACK (guy 12-11, #729: "taking pics from cache is an act of efficiency and convenience, not mandatory.
+// if we don't scroll and thus images are not loaded into cache then obviously a separate image download step is
+// required"). With {download: true}, a URL that neither read finds, i.e. the page never loaded it (a venue's
+// og:image when the page shows another size), is fetched ONCE here, via 'download'. A picture the page did load always
+// comes from the reads above, never from a second download. The app stores what it gets, so it does not ask again.
+async function downloadImage(url) {
+  try {
+    const resp = await fetch(url, { credentials: 'omit', signal: AbortSignal.timeout(20000) });
+    if (!resp.ok) return null;
+    const mime = (resp.headers.get('content-type') || '').split(';')[0].trim();
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    let bin = ''; for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+    return { url, mime, b64: btoa(bin), via: 'download' };
+  } catch { return null; }
+}
+async function cachedImages(tabId, urls, opts = {}) {
   const want = [...new Set((Array.isArray(urls) ? urls : []).map(String))].slice(0, 40);
   if (!tabId || !attachedTabs.has(tabId)) return { error: 'img:cached: this tab has no capture debugger (not a worker tab)', results: want.map((url) => ({ url, miss: true })) };
   const seen = imageResponses.get(tabId) || new Map();
@@ -165,6 +180,10 @@ async function cachedImages(tabId, urls) {
     }
     if (out && !/^image\//.test(out.mime)) out = null;
     if (out && (out.b64.length < 136 || out.b64.length > 20e6)) out = null;   // < ~100 bytes: not a picture; > ~15 MB: refuse
+    if (!out && opts.download && /^https?:/.test(url)) {
+      out = await downloadImage(url);
+      if (out && (!/^image\//.test(out.mime) || out.b64.length < 136 || out.b64.length > 20e6)) out = null;
+    }
     results.push(out || { url, miss: true });
   }
   return { results };
