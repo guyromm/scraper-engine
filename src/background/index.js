@@ -1031,8 +1031,9 @@ async function reloadWorkerTabsOnErrorPages(tabs) {
     frames.push({ t, err: !!(fr && fr.errorOccurred), clean: !!fr && !fr.errorOccurred && t.status === 'complete' });
   }
   // Only SETTLED tabs judge "all down": during an outage the self-drive apps keep re-homing, so their tabs are often
-  // mid-load (errorOccurred=false) and would otherwise hide that every finished load failed.
-  const settled = frames.filter((f) => f.t.status === 'complete');
+  // mid-load (errorOccurred=false) and would otherwise hide that every finished load failed. An error frame counts as
+  // settled whatever chrome.tabs says: a failed load can leave the tab 'loading' for good (see recoverDeadWorkerTabs).
+  const settled = frames.filter((f) => f.err || f.t.status === 'complete');
   if (settled.length && settled.every((f) => f.err)) _errTabsAllDown = true;
   else if (_errTabsAllDown && frames.some((f) => f.clean)) {
     _errTabsAllDown = false;
@@ -1668,7 +1669,14 @@ async function recoverDeadWorkerTabs() {
     // / not-yet-loaded URL; recovering then WRONGLY yanks the live worker tab to the base home URL
     // (the "redirects a post to facebook.com/#_fbw=1 and steals focus" bug). Skip loading tabs and the
     // transient about:blank entirely — only a SETTLED tab off its host is genuinely dead.
-    if (tab.status === 'loading') continue;
+    // A LOAD THAT FAILED IS NOT IN TRANSITION (2026-12-11). After ERR_CONNECTION_CLOSED, chrome.tabs can report the tab
+    // 'loading' for good while its main frame shows the network-error page (webNavigation: errorOccurred=true). The
+    // skip above then kept the websites worker on gesher-theatre's error page from 11:33Z with no collector running.
+    // Ask the frame: an error frame is settled and goes on to the checks below.
+    if (tab.status === 'loading') {
+      let fr = null; try { fr = await chrome.webNavigation.getFrame({ tabId, frameId: 0 }); } catch {}
+      if (!(fr && fr.errorOccurred)) continue;
+    }
     if (!url || url === 'about:blank' || url.startsWith('about:')) continue;
     const isErrorPage = url.startsWith('chrome-error:') || url.startsWith('chrome://');
     let owner = appForTab(url);
