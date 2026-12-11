@@ -90,22 +90,9 @@ say() { echo "[collection-monitor $(date +%H:%M:%S)] $*"; }
 # NEVER let a capture/yield alarm go through say() alone again: a monitor that cannot reach a human or
 # agent is not a monitor.
 escalate() { bash "$DIR/tools/notify-agent.sh" "$*" >/dev/null 2>&1 || true; say "ESCALATED: $*"; }
-# NAME THE CAUSE WHEN IT IS UPSTREAM (2026-10-09). Chrome reaches every site through the proxy in .env
-# (--proxy-server, dev-a's tinyproxy over tailscale). When dev-a went offline at 14:40 every page load
-# failed and capture died, but every alert guessed (CAPTURE DEAD, "REACH", "SDP/ICE") — the agent spent a
-# restart and 20 min finding it. On a stall, probe the proxy the way Chrome uses it and say what it found.
-proxy_cause() {
-  local px; px=$(grep -oE -- "--proxy-server=[^ \"']+" "$DIR/.env" 2>/dev/null | head -1 | cut -d= -f2-)
-  [ -z "$px" ] && { echo "proxy: none"; return; }
-  local code; code=$(curl -s -m8 -x "$px" -o /dev/null -w '%{http_code}' https://www.yad2.co.il/ 2>/dev/null)
-  if [ "$code" = "200" ] || [ "$code" = "301" ] || [ "$code" = "302" ]; then echo "proxy $px OK"
-  else
-    local host=${px#*://}; host=${host%%:*}
-    local line ts; line=$(tailscale status 2>/dev/null | awk -v h="$host" '$1==h {print; exit}')
-    if [ -n "$line" ]; then ts="$(echo "$line" | awk '{print $2}') is $(echo "$line" | grep -qw offline && echo OFFLINE || echo online)"; fi
-    echo "*** PROXY DOWN *** $px unreachable (http=${code:-none})${ts:+ — tailscale: $ts} → NO site can load; fix the proxy host, not Chrome"
-  fi
-}
+# NAME THE CAUSE WHEN IT IS UPSTREAM: tools/proxy-cause.sh probes the proxy the way Chrome uses it (shared with
+# collection-alarm.sh since 2026-12-11).
+proxy_cause() { bash "$DIR/tools/proxy-cause.sh"; }
 
 while true; do
   touch "$HB_DIR/capture"     # heartbeat FIRST — always, even if the probe below fails
