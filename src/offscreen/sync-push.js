@@ -86,6 +86,13 @@ function pushOptionsFor(remote) {
 //              mime, bytes_b64, captured_ts: t[captured_at]}, fetching every URL in the JSON array t[urls].
 //              Bytes, not URLs, because fbcdn URLs expire. An image that can't be fetched (expired: 403) is not
 //              sent and is counted in console; the post row is still pushed by its own remote.
+//              CACHE FIRST (guy 12-11, #729: "taking pics from cache is an act of efficiency and convenience, not
+//              mandatory. if we don't scroll and thus images are not loaded into cache then obviously a separate image
+//              download step is required"): a URL whose bytes the collector already stored from the browser cache
+//              (the app's `<prefix>_images` table, image_url -> mime, hex; `images` in the spec names another table)
+//              is sent from there; only the rest is downloaded. The FB group visit is its feed replay, which never
+//              draws the photos, so pethelp's come from the download today. Running totals per remote in
+//              _meta 'sync_push_photo_counts:<remote id>' ({cache, download, failed}), so #729 can read the split.
 function computedSel(opts) {
   const c = opts && opts.computed && typeof opts.computed === 'object' ? opts.computed : null;
   if (!c) return '';
@@ -116,19 +123,44 @@ async function fetchPhoto(url) {
   _photoCache.set(url, out);
   return out;
 }
-async function photoRows(rows, spec) {
-  const out = []; let failed = 0;
+const hexToB64 = (hex) => {
+  let bin = ''; for (let i = 0; i + 1 < hex.length; i += 2) bin += String.fromCharCode(parseInt(hex.substr(i, 2), 16));
+  return btoa(bin);
+};
+async function storedPhoto(table, url) {   // bytes the collector stored from the browser cache, or null
+  if (!table) return null;
+  try {
+    const r = (await q(`SELECT i.mime AS mime, i.hex AS hex FROM "${table}" i WHERE i.image_url = $1`, [url]))[0];
+    if (r && r.hex && r.hex.length > 200) return { mime: (r.mime || 'image/jpeg').split(';')[0], b64: hexToB64(r.hex) };
+  } catch {}
+  return null;
+}
+async function photoRows(rows, spec, remote) {
+  const out = []; const n = { cache: 0, download: 0, failed: 0 };
+  let table = spec.images || (String(remote?.snapshot_table || '').split('_')[0] + '_images');
+  try { if (!(await q(`SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name=$1`, [table])).length) table = null; } catch { table = null; }
   for (const row of rows) {
     let urls = [];
     try { urls = JSON.parse(row[spec.urls] || '[]'); } catch {}
     if (!Array.isArray(urls)) continue;
     for (let i = 0; i < urls.length; i++) {
-      const ph = await fetchPhoto(urls[i]);
-      if (!ph) { failed++; continue; }
+      let ph = await storedPhoto(table, urls[i]);
+      if (ph) n.cache++;
+      else { ph = await fetchPhoto(urls[i]); if (ph) n.download++; }
+      if (!ph) { n.failed++; continue; }
       out.push({ post_url: row[spec.key], position: i, mime: ph.mime, bytes_b64: ph.b64, captured_ts: toIsoZ(row[spec.captured_at || 'seen_at']) });
     }
   }
-  if (failed) console.warn(`[sync-push] photos: ${failed} image(s) could not be fetched (expired or gone), not sent`);
+  if (n.failed) console.warn(`[sync-push] photos: ${n.failed} image(s) could not be fetched (expired or gone), not sent`);
+  if (remote?.id != null && (n.cache || n.download || n.failed)) {
+    try {
+      const k = 'sync_push_photo_counts:' + remote.id;
+      let c = {}; try { c = JSON.parse((await q(`SELECT m.value AS v FROM _meta m WHERE m.key=$1`, [k]))[0]?.v || '{}'); } catch {}
+      for (const f of ['cache', 'download', 'failed']) c[f] = (Number(c[f]) || 0) + n[f];
+      c.since = c.since || new Date().toISOString(); c.at = new Date().toISOString();
+      await exec(`INSERT INTO _meta (key, value) VALUES ($1, $2) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, [k, JSON.stringify(c)]);
+    } catch {}
+  }
   return out;
 }
 function mapRow(row, colMap, drop) {
@@ -589,7 +621,7 @@ async function pushRemote(remote, drainHard = false) {
       // rejected with PGRST204 (rejectedColumns, learned below). This is the ACTUAL payload that gets
       // POSTed, so both strips MUST be here.
       const drop = rejectedColumns(remote.id);
-      const payload = pushOpts.photos ? (await photoRows(rowsToSend, pushOpts.photos)).map((r) => (drop.has('synced_by') ? r : { ...r, synced_by: auth.email })) : rowsToSend.map((row) => {
+      const payload = pushOpts.photos ? (await photoRows(rowsToSend, pushOpts.photos, remote)).map((r) => (drop.has('synced_by') ? r : { ...r, synced_by: auth.email })) : rowsToSend.map((row) => {
         const r = mapRow(row, columnMapFor(remote), drop);
         // synced_by is stamped AFTER mapRow, so the learned-drop must gate it here (2026-10-28): client-d's
         // table has no synced_by; the PGRST204 retry "dropped" it and then re-sent it, failing every batch.
