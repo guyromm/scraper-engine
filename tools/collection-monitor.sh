@@ -63,16 +63,18 @@ SNAP_MAX_MIN="${SNAP_MAX_MIN:-45}"
 # that hour has a row from that hour, so candidates from the last 60 min give the same answer. The midnight reach-back
 # (kept in reactions-monitor/collection-alarm, which also count 'new today') made this query grow all day: 10.8 s at
 # 16:28Z 12-08 once IG likers were back, holding the single DB connection every 10 min.
+# MATERIALIZED (12-12, #65): the per-reactor 'first seen' CTEs are counted several times below; without it SQLite
+# re-ran every correlated MIN(seen_at) lookup per count (query plan), 5.8-13.7 s per pass by the afternoon.
 SQL="WITH fb_cand AS (SELECT DISTINCT feedback_target_id AS ft, id AS rid
                         FROM fb_reactions_snapshot INDEXED BY fb_reactions_snapshot_page_hist_idx
                        WHERE seen_at >= datetime('now','-60 minutes') AND id IS NOT NULL),
-     firsts AS (SELECT c.ft||'|'||c.rid AS k,
+     firsts AS MATERIALIZED (SELECT c.ft||'|'||c.rid AS k,
                        (SELECT MIN(s.seen_at) FROM fb_reactions_snapshot s
                          WHERE s.feedback_target_id = c.ft AND s.id = c.rid) AS f
                   FROM fb_cand c),
      ig_cand AS (SELECT DISTINCT shortcode AS sc, liker_pk AS lp
                    FROM ig_post_likers_snapshot INDEXED BY ig_post_likers_snapshot_seen_idx WHERE seen_at >= datetime('now','-60 minutes')),
-     ig_likers_new AS (SELECT c.sc||'|'||c.lp AS k,
+     ig_likers_new AS MATERIALIZED (SELECT c.sc||'|'||c.lp AS k,
                               (SELECT MIN(s.seen_at) FROM ig_post_likers_snapshot s
                                 WHERE s.shortcode = c.sc AND s.liker_pk = c.lp) AS f
                          FROM ig_cand c)

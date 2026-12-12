@@ -105,17 +105,19 @@ IG_YIELD_CAP_MIN="${IG_YIELD_CAP_MIN:-12}"
 # CANDIDATES REACH BACK TO THE EARLIER OF MIDNIGHT AND THE WIDEST WINDOW (2026-10-08). Bounded to
 # date('now') alone, the set was EMPTY just after 00:00 UTC, so every hourly "new" count read 0 and
 # LOW-YIELD fired at 00:01 while 94 reaction + 5 liker captures had landed in the last 20 min.
+# MATERIALIZED (12-12, #65): the per-reactor 'first seen' CTEs are counted several times below; without it SQLite
+# re-ran every correlated MIN(seen_at) lookup per count (query plan), 5.8-13.7 s per pass by the afternoon.
 SQL="WITH fb_cand AS (SELECT DISTINCT feedback_target_id AS ft, id AS rid
                         FROM fb_reactions_snapshot INDEXED BY fb_reactions_snapshot_page_hist_idx
                        WHERE seen_at >= MIN(date('now'), datetime('now','-$(( WINDOW_MIN > IG_STALL_MIN ? WINDOW_MIN : IG_STALL_MIN )) minutes')) AND id IS NOT NULL AND req_id > 0),
-          fb AS (SELECT c.ft||'|'||c.rid AS k,
+          fb AS MATERIALIZED (SELECT c.ft||'|'||c.rid AS k,
                         (SELECT MIN(s.seen_at) FROM fb_reactions_snapshot s
                           WHERE s.feedback_target_id = c.ft AND s.id = c.rid) AS f
                    FROM fb_cand c),
           ig_cand AS (SELECT DISTINCT shortcode AS sc, liker_pk AS lp
                         FROM ig_post_likers_snapshot INDEXED BY ig_post_likers_snapshot_seen_idx
                        WHERE seen_at >= MIN(date('now'), datetime('now','-$(( WINDOW_MIN > IG_STALL_MIN ? WINDOW_MIN : IG_STALL_MIN )) minutes')) AND req_id > 0),
-          ig AS (SELECT c.sc||'|'||c.lp AS k,
+          ig AS MATERIALIZED (SELECT c.sc||'|'||c.lp AS k,
                         (SELECT MIN(s.seen_at) FROM ig_post_likers_snapshot s
                           WHERE s.shortcode = c.sc AND s.liker_pk = c.lp) AS f
                    FROM ig_cand c)
