@@ -169,10 +169,19 @@ while true; do
   # Instagram refusing it (checkpoint/HTML instead of JSON) arms likers:rest:hold:<why>. Alert ONCE per new
   # hold mark — that is the signal to go back to the 15-min gap (apps/instagram REST_MIN_GAP_MS).
   HOLD=$(timeout 30 node "$DIR/tools/db.mjs" -tA "SELECT MAX(id) || '|' || COUNT(*) || '|' || COALESCE(MAX(phase),'') FROM ig_collector_diag WHERE id > (SELECT MAX(id) - 20000 FROM ig_collector_diag) AND at >= datetime('now','-60 minutes') AND phase LIKE 'likers:rest:hold%'" 2>/dev/null | head -1)
+  # THE OUTCOME, NOT THE HOLD (12-12, #65). REST has answered 404 every day since 12-08: the endpoint is gone, likers
+  # come through the in-page dialog query, and the collector re-probes REST once a day, so a hold mark is now the
+  # expected daily result and alarmed every morning for nothing. Escalate a new hold only when NO liker capture (REST or
+  # dialog) landed in the last hour; otherwise log it in this pane.
   HOLD_ID=${HOLD%%|*}
   if [ -n "$HOLD_ID" ] && [ "$HOLD_ID" != "${LAST_HOLD_ID:-}" ]; then
     LAST_HOLD_ID=$HOLD_ID
-    escalate "IG REST HOLD — Instagram refused the liker endpoint (${HOLD#*|}) in the last hour. REST_MIN_GAP_MS is already 15 min (4/h, since 12-07); after a 404 the collector uses the likers dialog for 24 h and re-probes REST once. Check that dialog liker captures continue; repeated daily 404s mean the REST endpoint is gone, not a pacing problem."
+    LIKCAPS=$(timeout 30 node "$DIR/tools/db.mjs" -tA "SELECT COUNT(*) FROM r WHERE id > (SELECT MAX(id) - 30000 FROM r) AND op IN ('IGRestMediaLikers','PolarisPostLikedByListDialogQuery') AND ts >= datetime('now','-60 minutes')" 2>/dev/null | head -1)
+    if [ "${LIKCAPS:-0}" -gt 0 ] 2>/dev/null; then
+      say "ok: IG REST hold (${HOLD#*|}) while $LIKCAPS liker captures landed in the last hour (dialog path) — no alarm"
+    else
+      escalate "IG LIKERS STALLED — REST hold (${HOLD#*|}) and ZERO liker captures (REST or dialog) in the last hour (probe: '${LIKCAPS:-no answer}'). The dialog path is the main route since REST went 404 (12-08); check the IG worker and ig_collector_diag likers:* marks."
+    fi
   fi
   # IG FOLLOW JOB (2026-10-20, board #34): an action block / challenge on the follow account stops follows for the
   # day (follow:BLOCKED mark) and risks the same session's liker collection — alert ONCE per new block mark.
