@@ -21,11 +21,24 @@ q "SELECT id_from||' '||id_to||' '||rows_verified FROM r_retirement WHERE mode='
 grep -qE '^[0-9]+ [0-9]+ [0-9]+$' "$W/recs" || { say "FAIL: could not read backup records ($(head -c 120 "$W/recs"))"; exit 4; }
 # the box names a record (id_from, id_to] as ...-from<id_from+1>-to<id_to>.jsonl[ (n)].zst
 timeout 600 rclone lsf "$REMOTE" --include '*-r-backup-*-from*-to*.zst' > "$W/box" 2>/dev/null || { say "FAIL: cannot list $REMOTE"; exit 5; }
-: > "$W/want"; miss=0
+: > "$W/want"; : > "$W/have"; : > "$W/nofile"; miss=0
 while read -r a b n; do
-  f=$(grep -E -- "-from$((a + 1))-to${b}\.jsonl( \([0-9]+\))?\.zst$" "$W/box" | head -1)
-  [ -n "$f" ] && echo "$f" >> "$W/want" || { miss=$((miss + 1)); say "missing on box: record ($a,$b]"; }
+  # EVERY file named for the record, not only the first: a name can lie (12-12: ...-from3143261-to3143390 held another
+  # record's rows, 3143031-3143280) and the range was then backfilled into a second file of the same range. The restore
+  # is INSERT OR IGNORE, so extra files cost only download time; the count check below is the proof either way.
+  f=$(grep -E -- "-from$((a + 1))-to${b}\.jsonl( \([0-9]+\))?\.zst$" "$W/box")
+  if [ -n "$f" ]; then echo "$f" >> "$W/want"; echo "$a $b" >> "$W/have"; else echo "$a $b" >> "$W/nofile"; fi
 done < "$W/recs"
+# OVERLAPPING RECORDS (12-12, ids 3142861-3143280): a record whose own file is not on the box passes this step only when
+# the records that DO have files cover its whole range (a,b] with no hole. Two such records were overlapping re-exports
+# (e.g. (3142861,3143012] beside (3142861,3142965] + (3142965,3143012]) whose rows are all in those other files. The
+# row-count check below still runs for every record, against the restore of the files that exist.
+touch "$W/have" "$W/nofile"
+while read -r a b; do
+  if sort -n "$W/have" | awk -v a="$a" -v b="$b" 'BEGIN{c=a} $1<=c && $2>c {c=$2} END{exit !(c>=b)}'; then
+    say "record ($a,$b]: no own file on the box, its range is covered by other records' files"
+  else miss=$((miss + 1)); say "missing on box: record ($a,$b]"; fi
+done < "$W/nofile"
 [ "$miss" -eq 0 ] || { say "FAIL: $miss record(s) have no segment on the box"; exit 6; }
 mkdir -p "$W/seg"
 timeout 1800 rclone copy "$REMOTE" "$W/seg" --files-from "$W/want" --transfers 4 2>>"$LOG" || { say "FAIL: download"; exit 7; }
