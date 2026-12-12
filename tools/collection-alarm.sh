@@ -66,10 +66,12 @@ shout() {
 # CANDIDATES REACH BACK TO THE EARLIER OF MIDNIGHT AND THE WIDEST WINDOW (2026-10-08). Bounded to
 # date('now') alone, the set was EMPTY just after 00:00 UTC, so every hourly "new" count read 0 and
 # LOW-YIELD fired at 00:01 while 94 reaction + 5 liker captures had landed in the last 20 min.
+# MATERIALIZED (12-12, #65): the per-reactor 'first seen' CTEs are counted several times below; without it SQLite
+# re-ran every correlated MIN(seen_at) lookup per count (query plan), 5.8-13.7 s per pass by the afternoon.
 SQL="WITH fb_cand AS (SELECT DISTINCT feedback_target_id AS ft, id AS rid
                         FROM fb_reactions_snapshot INDEXED BY fb_reactions_snapshot_page_hist_idx
                        WHERE seen_at >= MIN(date('now'), datetime('now','-60 minutes')) AND id IS NOT NULL),
-          fb AS (SELECT c.ft||'|'||c.rid AS k,
+          fb AS MATERIALIZED (SELECT c.ft||'|'||c.rid AS k,
                         (SELECT MIN(s.seen_at) FROM fb_reactions_snapshot s
                           WHERE s.feedback_target_id = c.ft AND s.id = c.rid) AS f
                    FROM fb_cand c)
